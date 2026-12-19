@@ -1,30 +1,23 @@
-
 import os
-from dotenv import load_dotenv
+from app.core.config import settings
 from openai import OpenAI
 
-# 1. 加载 .env 配置
-load_dotenv()
 
-# 2. 获取 API Key
-api_key = os.getenv("DEEPSEEK_API_KEY")
 
-if not api_key:
-    raise ValueError("请检查 .env 中的 DEEPSEEK_API_KEY")
 
 # 3. 创建 DeepSeek 客户端
 client = OpenAI(
-    api_key=api_key,
-    base_url="https://api.deepseek.com"
+    api_key=settings.deepseek_api_key,
+    base_url=str(settings.deepseek_base_url),
 )
 
 # 4. 发送请求
 response = client.chat.completions.create(
-    model="deepseek-flash",
+    model=settings.deepseek_model,
     messages=[
         {
             "role": "system",
-            "content": "你是一名资深云计算架构师，请使用中文回答。"
+            "content":  settings.system_prompt
         },
         {
             "role": "user",
