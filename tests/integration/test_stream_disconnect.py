@@ -1,54 +1,144 @@
 
 import asyncio
+import json
 
-import httpx
 import pytest
 
 from app.core.redis_client import redis_client
 from app.sessions.manager import session_manager
+from app.services.llm_service import llm_service
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_stream_disconnect(test_session):
+async def test_stream_disconnect(test_session, live_server, monkeypatch):
+    """客户端通过原生 TCP 断开流式连接后，服务端应取消生成并释放锁。"""
+
     session_id = test_session
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
 
-    received_data = False
+    async def fake_chat_stream(messages):
+        try:
+            started.set()
+            yield "这是模拟的第一段回答。"
 
-    async with httpx.AsyncClient(timeout=None) as client:
-        async with client.stream(
-            "POST",
-            "http://127.0.0.1:8000/chat/stream",
-            json={
+            # 持续等待，模拟模型还在生成。
+            await asyncio.Event().wait()
+
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(
+        llm_service,
+        "chat_stream",
+        fake_chat_stream,
+    )
+
+    # 从 live_server 提取 host 和 port。
+    from urllib.parse import urlparse
+
+    parsed = urlparse(live_server)
+    host = parsed.hostname
+    port = parsed.port
+
+    reader = None
+    writer = None
+
+    try:
+        reader, writer = await asyncio.open_connection(
+            host,
+            port,
+        )
+
+        body = json.dumps(
+            {
                 "message": "请详细介绍 Kubernetes 的架构。",
                 "session_id": session_id,
             },
-        ) as response:
-            assert response.status_code == 200
+            ensure_ascii=False,
+        ).encode("utf-8")
 
-            async for line in response.aiter_lines():
-                if line.startswith("data:"):
-                    received_data = True
+        request_headers = (
+            "POST /chat/stream HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Accept: text/event-stream\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii")
 
-                    # 收到第一段数据后主动断开
-                    break
+        writer.write(request_headers + body)
+        await writer.drain()
 
-    assert received_data, "客户端没有收到任何 SSE 数据"
+        # 读取 HTTP 响应头。
+        response_headers = await asyncio.wait_for(
+            reader.readuntil(b"\r\n\r\n"),
+            timeout=10,
+        )
 
-    # 等待服务端完成取消和锁清理
+
+        assert b"200 OK" in response_headers
+
+        # 等待模拟模型开始生成。
+        await asyncio.wait_for(
+            started.wait(),
+            timeout=5,
+        )
+
+        # 读取 SSE 数据，直到第一段内容到达。
+        received_data = False
+
+        while True:
+            line = await asyncio.wait_for(
+                reader.readline(),
+                timeout=10,
+            )
+
+            if not line:
+                break
+
+
+            if line.startswith(b"data:"):
+                received_data = True
+                break
+
+        assert received_data
+
+        # 真正关闭 TCP 连接。
+        writer.close()
+        await writer.wait_closed()
+        writer = None
+
+
+        # 验证服务端生成器收到取消信号。
+        await asyncio.wait_for(
+            cancelled.wait(),
+            timeout=5,
+        )
+
+
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    # 等待 Redis 锁释放。
     lock_key = f"session_lock:{session_id}"
 
-    for _ in range(50):
-        lock_exists = await redis_client.exists(lock_key)
+    async def wait_for_lock_release():
+        while await redis_client.exists(lock_key):
+            await asyncio.sleep(0.1)
 
-        if lock_exists == 0:
-            break
+    await asyncio.wait_for(
+        wait_for_lock_release(),
+        timeout=10,
+    )
 
-        await asyncio.sleep(0.1)
-
-    assert lock_exists == 0, "客户端断开后 Redis 锁没有释放"
-
-    # 检查会话历史
     messages = await session_manager.get_messages(session_id)
     roles = [message["role"] for message in messages]
 

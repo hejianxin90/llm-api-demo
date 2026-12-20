@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from contextlib import asynccontextmanager
 from app.core.redis_client import redis_client
 from app.sessions.manager import LockRenewalError
+from starlette.types import ASGIApp, Scope, Receive, Send, Message
 
 
 @asynccontextmanager
@@ -36,18 +37,41 @@ app = FastAPI(
 )
 
 
-@app.middleware("http")
-async def request_id_middleware(request: Request, call_next):
-    request_id = str(uuid.uuid4())
-    request.state.request_id = request_id
-    token = request_id_var.set(request_id)
+class RequestIDMiddleware:
+    """纯 ASGI Request ID 中间件，支持流式响应。"""
 
-    try:
-        response = await call_next(request)
-        response.headers["X-Request-ID"] = request_id
-        return response
-    finally:
-        request_id_var.reset(token)
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = str(uuid.uuid4())
+        scope.setdefault("state", {})["request_id"] = request_id
+        token = request_id_var.set(request_id)
+
+        async def send_with_request_id(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.append((b"x-request-id", request_id.encode("ascii")))
+                message = {**message, "headers": headers}
+
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        finally:
+            request_id_var.reset(token)
+
+
+app.add_middleware(RequestIDMiddleware)
 
 
 logger = logging.getLogger(__name__)
@@ -371,6 +395,7 @@ async def chat_stream(request: ChatRequest):
             yield f"event: error\ndata: {error_data}\n\n"
 
         finally:
+
             logger.info("流式生成器退出，session_id=%s", session_id)
 
     return StreamingResponse(

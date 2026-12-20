@@ -1,12 +1,13 @@
 import pytest
 from httpx import ASGITransport, AsyncClient
 import asyncio
-
+from fastapi import Request
 from app.core.request_context import request_id_var
 from contextlib import asynccontextmanager
 from app.sessions.manager import LockRenewalError
 from app.core.redis_client import redis_client
-from api import app, chat_stream
+from api import app, chat_stream, RequestIDMiddleware
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -62,7 +63,34 @@ async def test_request_id_middleware():
     assert request_id_var.get() == "-"
 
 
-from fastapi import Request
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_request_id_middleware_non_http():
+    """非 HTTP 类型的 ASGI 请求应直接传递给下游应用。"""
+
+    called = False
+
+    async def fake_app(scope, receive, send):
+        nonlocal called
+        called = True
+
+    middleware = RequestIDMiddleware(fake_app)
+
+    scope = {
+        "type": "websocket",
+        "asgi": {"version": "3.0"},
+    }
+
+    async def fake_receive():
+        return {"type": "websocket.connect"}
+
+    async def fake_send(message):
+        pass
+
+    await middleware(scope, fake_receive, fake_send)
+
+    assert called is True
+    assert "state" not in scope
 
 
 @pytest.mark.unit
@@ -251,6 +279,7 @@ async def test_chat_lock_renewal_failure(test_session, monkeypatch):
     assert response.status_code == 503
     assert response.json()["detail"] == "会话锁续期失败，请重试"
 
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_chat_session_not_found(monkeypatch):
@@ -280,6 +309,7 @@ async def test_chat_session_not_found(monkeypatch):
     assert response.status_code == 404
     assert response.json()["detail"] == "会话不存在或已过期，请创建新会话"
 
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_chat_model_error(test_session, monkeypatch):
@@ -308,6 +338,7 @@ async def test_chat_model_error(test_session, monkeypatch):
 
     assert response.status_code == 502
     assert "模拟 DeepSeek API 调用异常" not in response.text
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -356,6 +387,7 @@ async def test_chat_stream_success(test_session, monkeypatch):
         "content": "你好，这是测试回复。",
     }
 
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_chat_stream_model_error(test_session, monkeypatch):
@@ -399,15 +431,12 @@ async def test_chat_stream_model_error(test_session, monkeypatch):
     messages = await session_manager.get_messages(test_session)
 
     assert not any(
-        message["role"] == "user"
-        and message["content"] == "测试流式异常"
+        message["role"] == "user" and message["content"] == "测试流式异常"
         for message in messages
     )
 
-    assert not any(
-        message["role"] == "assistant"
-        for message in messages
-    )
+    assert not any(message["role"] == "assistant" for message in messages)
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -428,6 +457,7 @@ async def test_chat_stream_session_not_found():
 
     assert response.status_code == 404
     assert response.json()["detail"] == "会话不存在或已过期，请创建新会话"
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -462,6 +492,7 @@ async def test_chat_stream_lock_timeout(test_session, monkeypatch):
     assert "会话正在处理中，请稍后重试" in response.text
     assert "event: done" not in response.text
 
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_chat_stream_lock_renewal_failure(test_session, monkeypatch):
@@ -494,6 +525,7 @@ async def test_chat_stream_lock_renewal_failure(test_session, monkeypatch):
     assert "event: error" in response.text
     assert "会话锁续期失败" in response.text
     assert "event: done" not in response.text
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -543,6 +575,7 @@ async def test_chat_creates_session_when_session_id_missing(monkeypatch):
     # 清理本测试创建的会话
     await session_manager.delete_session(data["session_id"])
 
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_chat_stream_creates_session_when_session_id_missing(monkeypatch):
@@ -575,6 +608,7 @@ async def test_chat_stream_creates_session_when_session_id_missing(monkeypatch):
 
     # 从 SSE 响应中确认自动生成的 session_id
     # 当前 SSE 响应不返回 session_id，因此通过 Redis 无法直接定位会话。
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -620,6 +654,7 @@ async def test_chat_rollback_failure(test_session, monkeypatch, caplog):
     # 回滚异常应该被记录
     assert "回滚用户消息失败" in caplog.text
 
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_app_lifespan(monkeypatch):
@@ -636,6 +671,7 @@ async def test_app_lifespan(monkeypatch):
         close_mock.assert_not_awaited()
 
     close_mock.assert_awaited_once()
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio

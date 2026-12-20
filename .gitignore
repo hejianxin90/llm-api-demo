@@ -4,3 +4,11 @@ venv/
 .venv/
 __pycache__/
 *.pyc
+
+# Test and coverage artifacts
+.coverage
+.coverage.*
+coverage.xml
+test_failure.log
+test_result.txt
+.pytest_cache/
