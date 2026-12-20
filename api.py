@@ -126,63 +126,52 @@ async def chat(request: ChatRequest):
     try:
         async with session_manager.session_lock(session_id):
 
-            # 检查会话是否存在
+            # 1. 检查会话是否存在
             try:
-                messages = await session_manager.get_messages(session_id)
+                await session_manager.get_messages(session_id)
             except ValueError:
                 raise HTTPException(
                     status_code=404,
                     detail="会话不存在或已过期，请创建新会话",
                 )
 
-            # 保存用户消息
-            await session_manager.add_message(session_id, "user", request.message)
+            # 2. 保存用户消息
+            await session_manager.add_message(
+                session_id,
+                "user",
+                request.message,
+            )
 
-            # 重新读取完整历史
+            # 3. 读取完整历史
             messages = await session_manager.get_messages(session_id)
 
+            # 4. 调用模型
+            llm_start_time = time.perf_counter()
+
+            preprocess_duration = llm_start_time - start_time
+
+            logger.info(
+                "API 前处理完成，session_id=%s，preprocess_duration=%.3fs",
+                session_id,
+                preprocess_duration,
+            )
+
             try:
-                llm_start_time = time.perf_counter()
-                preprocess_duration = llm_start_time - start_time
-
-                logger.info(
-                    "API 前处理完成，session_id=%s，preprocess_duration=%.3fs",
-                    session_id,
-                    preprocess_duration,
-                )
-
                 answer = await llm_service.chat_async(messages)
 
-                llm_duration = time.perf_counter() - llm_start_time
-
-                logger.info(
-                    "模型调用成功，session_id=%s，llm_duration=%.3fs",
-                    session_id,
-                    llm_duration,
-                )
-
-                # 保存模型回答
-                await session_manager.add_message(session_id, "assistant", answer)
-
-                # 保留 system prompt 和最近 20 条消息
-                await session_manager.trim_messages(session_id)
-
-                duration = time.perf_counter() - start_time
-
-                logger.info(
-                    "聊天请求处理完成，session_id=%s，duration=%.3fs",
-                    session_id,
-                    duration,
-                )
-
-                return ChatResponse(
-                    session_id=session_id,
-                    answer=answer,
-                    model=settings.deepseek_model,
-                )
-
             except Exception:
-                await session_manager.remove_last_message(session_id)
+                # 仅模型调用失败时，回滚本次 user 消息
+                try:
+                    await session_manager.remove_message(
+                        session_id,
+                        "user",
+                        request.message,
+                    )
+                except Exception:
+                    logger.exception(
+                        "回滚用户消息失败，session_id=%s",
+                        session_id,
+                    )
 
                 logger.exception(
                     "DeepSeek API 调用异常，session_id=%s",
@@ -210,6 +199,40 @@ async def chat(request: ChatRequest):
                     detail="DeepSeek API 调用失败，请检查 API 服务、密钥和网络连接。",
                 )
 
+            # 5. 模型调用成功
+            llm_duration = time.perf_counter() - llm_start_time
+
+            logger.info(
+                "模型调用成功，session_id=%s，llm_duration=%.3fs",
+                session_id,
+                llm_duration,
+            )
+
+            # 6. 保存 assistant 消息
+            await session_manager.add_message(
+                session_id,
+                "assistant",
+                answer,
+            )
+
+            # 7. 裁剪历史消息
+            await session_manager.trim_messages(session_id)
+
+            # 8. 返回响应
+            duration = time.perf_counter() - start_time
+
+            logger.info(
+                "聊天请求处理完成，session_id=%s，duration=%.3fs",
+                session_id,
+                duration,
+            )
+
+            return ChatResponse(
+                session_id=session_id,
+                answer=answer,
+                model=settings.deepseek_model,
+            )
+
     except TimeoutError:
         logger.warning(
             "获取会话锁超时，session_id=%s",
@@ -220,7 +243,13 @@ async def chat(request: ChatRequest):
             status_code=409,
             detail="会话正在处理中，请稍后重试",
         )
+
     except LockRenewalError:
+        logger.exception(
+            "Redis 会话锁续期失败，session_id=%s",
+            session_id,
+        )
+
         raise HTTPException(
             status_code=503,
             detail="会话锁续期失败，请重试",
@@ -297,7 +326,11 @@ async def chat_stream(request: ChatRequest):
                         session_id,
                     )
 
-                    await session_manager.remove_last_message(session_id)
+                    await session_manager.remove_message(
+                        session_id,
+                        "user",
+                        request.message,
+                    )
 
                     error_data = json.dumps(
                         {"error": "DeepSeek API 调用失败"},

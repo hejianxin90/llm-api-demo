@@ -50,6 +50,7 @@ class SessionManager:
             blocking_timeout=10,
         )
 
+        # 1. 获取 Redis 锁
         acquired = await lock.acquire()
 
         if not acquired:
@@ -71,11 +72,16 @@ class SessionManager:
         # 标记是否已经进入清理阶段
         cleanup_started = False
 
+        # 防止重复执行清理
+        cleanup_completed = False
+
+        # 2. 创建后台续期任务
         renew_task = asyncio.create_task(
             self._renew_lock(lock),
             name=f"redis-lock-renew-{session_id}",
         )
 
+        # 3. 监听续期任务
         def on_renew_done(task):
             """续期任务异常退出时，停止业务任务"""
 
@@ -106,6 +112,7 @@ class SessionManager:
 
         renew_task.add_done_callback(on_renew_done)
 
+        # 4. 定义统一清理函数
         async def cleanup():
             """取消续期任务并释放 Redis 锁"""
 
@@ -114,6 +121,7 @@ class SessionManager:
                 session_id,
             )
 
+            # 停止后台续期任务
             renew_task.cancel()
 
             try:
@@ -125,11 +133,19 @@ class SessionManager:
                     session_id,
                 )
 
-            except Exception:
-                logger.exception(
-                    "Redis 锁续期任务异常，继续执行锁清理，session_id=%s",
-                    session_id,
-                )
+            except Exception as exc:
+                # 已经记录过的续期异常，不重复打印 traceback
+                if exc is renewal_error:
+                    logger.warning(
+                        "Redis 锁续期异常已处理，继续执行锁清理，session_id=%s",
+                        session_id,
+                    )
+                else:
+                    # 其他未知异常保留完整 traceback
+                    logger.exception(
+                        "Redis 锁续期任务发生未预期异常，继续执行锁清理，session_id=%s",
+                        session_id,
+                    )
 
             # 检查锁所有权
             is_owned = await lock.owned()
@@ -153,16 +169,14 @@ class SessionManager:
                     session_id,
                 )
 
+        # 5. 执行业务逻辑
         try:
             yield
 
         except asyncio.CancelledError as exc:
-            # 只有明确由续期失败触发的取消，才转换为业务异常
-            if (
-                exc.args
-                and exc.args[0] is cancel_token
-                and renewal_error is not None
-            ):
+
+            # 只有续期失败触发的内部取消，才转换为业务异常
+            if exc.args and exc.args[0] is cancel_token and renewal_error is not None:
                 logger.error(
                     "Redis 锁续期失败，业务任务已停止，session_id=%s",
                     session_id,
@@ -176,24 +190,30 @@ class SessionManager:
             raise
 
         finally:
+            # 6. 进入清理阶段
             cleanup_started = True
 
-            # 直接执行清理，不再创建独立 cleanup_task
+            # 使用取消屏蔽，保证清理过程尽可能完成
             with anyio.CancelScope(shield=True):
-                try:
-                    await cleanup()
 
-                except asyncio.CancelledError:
-                    logger.exception(
-                        "Redis 锁清理被取消，session_id=%s",
-                        session_id,
-                    )
+                if not cleanup_completed:
+                    try:
+                        await cleanup()
 
-                except Exception:
-                    logger.exception(
-                        "Redis 锁清理失败，session_id=%s",
-                        session_id,
-                    )
+                    except asyncio.CancelledError:
+                        logger.exception(
+                            "Redis 锁清理被取消，session_id=%s",
+                            session_id,
+                        )
+
+                    except Exception:
+                        logger.exception(
+                            "Redis 锁清理失败，session_id=%s",
+                            session_id,
+                        )
+
+                    finally:
+                        cleanup_completed = True
 
     async def create_session(self) -> str:
         """创建一个新的会话"""
@@ -259,6 +279,27 @@ class SessionManager:
 
         if len(messages) > 1:
             await redis_client.rpop(key)
+
+    async def remove_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+    ):
+        """删除最后一条匹配指定角色和内容的消息"""
+
+        key = f"session:{session_id}"
+
+        message = {
+            "role": role,
+            "content": content,
+        }
+
+        await redis_client.lrem(
+            key,
+            -1,
+            json.dumps(message, ensure_ascii=False),
+        )
 
     async def trim_messages(
         self,
