@@ -1,9 +1,16 @@
-
 from unittest.mock import AsyncMock, MagicMock, patch
+
 
 import pytest
 
 from app.services.llm_service import LLMService
+from app.core.metrics import (
+    LLM_TOKENS_TOTAL,
+    LLM_REQUESTS_TOTAL,
+    LLM_ERRORS_TOTAL,
+    LLM_REQUEST_DURATION,
+)
+
 
 class FakeStream:
     """用于测试的异步流对象。"""
@@ -18,20 +25,18 @@ class FakeStream:
 
     async def _generate(self):
         for content in self.contents:
-            yield MagicMock(
-                choices=[
-                    MagicMock(delta=MagicMock(content=content))
-                ]
-            )
+            yield MagicMock(choices=[MagicMock(delta=MagicMock(content=content))])
 
         if self.error:
             raise self.error
 
+
 @pytest.fixture
 def service():
     """创建一个不连接真实模型服务的 LLMService。"""
-    with patch("app.services.llm_service.OpenAI"), \
-         patch("app.services.llm_service.AsyncOpenAI"):
+    with patch("app.services.llm_service.OpenAI"), patch(
+        "app.services.llm_service.AsyncOpenAI"
+    ):
         return LLMService()
 
 
@@ -39,9 +44,7 @@ def service():
 def test_chat_returns_content(service):
     """同步聊天正常返回模型内容。"""
     service.client.chat.completions.create.return_value = MagicMock(
-        choices=[
-            MagicMock(message=MagicMock(content="你好"))
-        ]
+        choices=[MagicMock(message=MagicMock(content="你好"))]
     )
 
     result = service.chat([{"role": "user", "content": "你好"}])
@@ -53,9 +56,7 @@ def test_chat_returns_content(service):
 def test_chat_returns_empty_string_when_content_is_none(service):
     """同步聊天内容为 None 时返回空字符串。"""
     service.client.chat.completions.create.return_value = MagicMock(
-        choices=[
-            MagicMock(message=MagicMock(content=None))
-        ]
+        choices=[MagicMock(message=MagicMock(content=None))]
     )
 
     result = service.chat([{"role": "user", "content": "你好"}])
@@ -69,15 +70,11 @@ async def test_chat_async_returns_content(service):
     """异步聊天正常返回模型内容。"""
     service.async_client.chat.completions.create = AsyncMock(
         return_value=MagicMock(
-            choices=[
-                MagicMock(message=MagicMock(content="异步回答"))
-            ]
+            choices=[MagicMock(message=MagicMock(content="异步回答"))]
         )
     )
 
-    result = await service.chat_async(
-        [{"role": "user", "content": "你好"}]
-    )
+    result = await service.chat_async([{"role": "user", "content": "你好"}])
 
     assert result == "异步回答"
 
@@ -87,19 +84,12 @@ async def test_chat_async_returns_content(service):
 async def test_chat_async_returns_empty_string_when_content_is_none(service):
     """异步聊天内容为 None 时返回空字符串。"""
     service.async_client.chat.completions.create = AsyncMock(
-        return_value=MagicMock(
-            choices=[
-                MagicMock(message=MagicMock(content=None))
-            ]
-        )
+        return_value=MagicMock(choices=[MagicMock(message=MagicMock(content=None))])
     )
 
-    result = await service.chat_async(
-        [{"role": "user", "content": "你好"}]
-    )
+    result = await service.chat_async([{"role": "user", "content": "你好"}])
 
     assert result == ""
-
 
 
 @pytest.mark.unit
@@ -108,15 +98,11 @@ async def test_chat_stream_returns_chunks(service):
     """流式聊天正常输出多个文本片段，并关闭 stream。"""
     stream = FakeStream(["你好", "世界"])
 
-    service.async_client.chat.completions.create = AsyncMock(
-        return_value=stream
-    )
+    service.async_client.chat.completions.create = AsyncMock(return_value=stream)
 
     result = [
         content
-        async for content in service.chat_stream(
-            [{"role": "user", "content": "你好"}]
-        )
+        async for content in service.chat_stream([{"role": "user", "content": "你好"}])
     ]
 
     assert result == ["你好", "世界"]
@@ -129,15 +115,11 @@ async def test_chat_stream_skips_empty_content(service):
     """流式聊天跳过空内容片段。"""
     stream = FakeStream(["你好", None, "", "世界"])
 
-    service.async_client.chat.completions.create = AsyncMock(
-        return_value=stream
-    )
+    service.async_client.chat.completions.create = AsyncMock(return_value=stream)
 
     result = [
         content
-        async for content in service.chat_stream(
-            [{"role": "user", "content": "你好"}]
-        )
+        async for content in service.chat_stream([{"role": "user", "content": "你好"}])
     ]
 
     assert result == ["你好", "世界"]
@@ -153,15 +135,11 @@ async def test_chat_stream_closes_stream_when_error_occurs(service):
         error=RuntimeError("模拟流式读取异常"),
     )
 
-    service.async_client.chat.completions.create = AsyncMock(
-        return_value=stream
-    )
+    service.async_client.chat.completions.create = AsyncMock(return_value=stream)
 
     async def consume():
         result = []
-        async for content in service.chat_stream(
-            [{"role": "user", "content": "你好"}]
-        ):
+        async for content in service.chat_stream([{"role": "user", "content": "你好"}]):
             result.append(content)
         return result
 
@@ -169,3 +147,261 @@ async def test_chat_stream_closes_stream_when_error_occurs(service):
         await consume()
 
     stream.close.assert_awaited_once()
+
+
+def test_record_usage():
+    usage = MagicMock(
+        prompt_tokens=100,
+        completion_tokens=50,
+    )
+
+    before_input = LLM_TOKENS_TOTAL.labels(direction="input")._value.get()
+
+    before_output = LLM_TOKENS_TOTAL.labels(direction="output")._value.get()
+
+    LLMService._record_usage(usage)
+
+    after_input = LLM_TOKENS_TOTAL.labels(direction="input")._value.get()
+
+    after_output = LLM_TOKENS_TOTAL.labels(direction="output")._value.get()
+
+    assert after_input - before_input == 100
+    assert after_output - before_output == 50
+
+
+def test_chat_increments_request_counter(service):
+    before = LLM_REQUESTS_TOTAL.labels(method="chat")._value.get()
+
+    service.client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="Hello"))],
+        usage=None,
+    )
+
+    result = service.chat([{"role": "user", "content": "Hi"}])
+
+    after = LLM_REQUESTS_TOTAL.labels(method="chat")._value.get()
+
+    assert result == "Hello"
+    assert after - before == 1
+
+
+def test_chat_records_request_duration(service):
+    def get_count():
+        for metric in LLM_REQUEST_DURATION.collect():
+            for sample in metric.samples:
+                if (
+                    sample.name == "llm_request_duration_seconds_count"
+                    and sample.labels.get("method") == "chat"
+                ):
+                    return sample.value
+        return 0
+
+    before_count = get_count()
+
+    service.client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="Hello"))],
+        usage=None,
+    )
+
+    result = service.chat([{"role": "user", "content": "Hi"}])
+
+    after_count = get_count()
+
+    assert result == "Hello"
+    assert after_count - before_count == 1
+
+
+def test_chat_increments_error_counter(service):
+    before = LLM_ERRORS_TOTAL.labels(method="chat")._value.get()
+
+    service.client.chat.completions.create.side_effect = RuntimeError(
+        "DeepSeek API error"
+    )
+
+    with pytest.raises(RuntimeError, match="DeepSeek API error"):
+        service.chat([{"role": "user", "content": "Hi"}])
+
+    after = LLM_ERRORS_TOTAL.labels(method="chat")._value.get()
+
+    assert after - before == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_async_increments_request_counter(service):
+    before = LLM_REQUESTS_TOTAL.labels(method="chat_async")._value.get()
+
+    service.async_client.chat.completions.create = AsyncMock(
+        return_value=MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Hello"))],
+            usage=None,
+        )
+    )
+
+    result = await service.chat_async([{"role": "user", "content": "Hi"}])
+
+    after = LLM_REQUESTS_TOTAL.labels(method="chat_async")._value.get()
+
+    assert result == "Hello"
+    assert after - before == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_async_increments_error_counter(service):
+    before = LLM_ERRORS_TOTAL.labels(method="chat_async")._value.get()
+
+    service.async_client.chat.completions.create = AsyncMock(
+        side_effect=RuntimeError("DeepSeek API error")
+    )
+
+    with pytest.raises(RuntimeError, match="DeepSeek API error"):
+        await service.chat_async([{"role": "user", "content": "Hi"}])
+
+    after = LLM_ERRORS_TOTAL.labels(method="chat_async")._value.get()
+
+    assert after - before == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_increments_request_counter(service):
+    before = LLM_REQUESTS_TOTAL.labels(method="chat_stream")._value.get()
+
+    fake_stream = FakeStream(["Hello", " World"])
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=fake_stream)
+
+    result = [
+        chunk
+        async for chunk in service.chat_stream([{"role": "user", "content": "Hi"}])
+    ]
+
+    after = LLM_REQUESTS_TOTAL.labels(method="chat_stream")._value.get()
+
+    assert result == ["Hello", " World"]
+    assert after - before == 1
+    fake_stream.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_increments_error_counter(service):
+    before = LLM_ERRORS_TOTAL.labels(method="chat_stream")._value.get()
+
+    fake_stream = FakeStream(
+        ["Hello"],
+        error=RuntimeError("DeepSeek stream error"),
+    )
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=fake_stream)
+
+    with pytest.raises(RuntimeError, match="DeepSeek stream error"):
+        async for _ in service.chat_stream([{"role": "user", "content": "Hi"}]):
+            pass
+
+    after = LLM_ERRORS_TOTAL.labels(method="chat_stream")._value.get()
+
+    assert after - before == 1
+    fake_stream.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_records_token_usage(service):
+    before_input = LLM_TOKENS_TOTAL.labels(direction="input")._value.get()
+
+    before_output = LLM_TOKENS_TOTAL.labels(direction="output")._value.get()
+
+    usage_chunk = MagicMock(
+        choices=[],
+        usage=MagicMock(
+            prompt_tokens=120,
+            completion_tokens=80,
+        ),
+    )
+
+    class UsageStream:
+        def __init__(self):
+            self.close = AsyncMock()
+
+        def __aiter__(self):
+            async def generate():
+                yield usage_chunk
+
+            return generate()
+
+    fake_stream = UsageStream()
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=fake_stream)
+
+    result = [
+        chunk
+        async for chunk in service.chat_stream([{"role": "user", "content": "Hi"}])
+    ]
+
+    after_input = LLM_TOKENS_TOTAL.labels(direction="input")._value.get()
+
+    after_output = LLM_TOKENS_TOTAL.labels(direction="output")._value.get()
+
+    assert result == []
+    assert after_input - before_input == 120
+    assert after_output - before_output == 80
+    fake_stream.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_chat_async_records_request_duration(service):
+    def get_count():
+        for metric in LLM_REQUEST_DURATION.collect():
+            for sample in metric.samples:
+                if (
+                    sample.name == "llm_request_duration_seconds_count"
+                    and sample.labels.get("method") == "chat_async"
+                ):
+                    return sample.value
+        return 0
+
+    before_count = get_count()
+
+    service.async_client.chat.completions.create = AsyncMock(
+        return_value=MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Hello"))],
+            usage=None,
+        )
+    )
+
+    result = await service.chat_async([{"role": "user", "content": "Hi"}])
+
+    after_count = get_count()
+
+    assert result == "Hello"
+    assert after_count - before_count == 1
+
+@pytest.mark.asyncio
+async def test_chat_stream_records_request_duration(service):
+    def get_count():
+        for metric in LLM_REQUEST_DURATION.collect():
+            for sample in metric.samples:
+                if (
+                    sample.name == "llm_request_duration_seconds_count"
+                    and sample.labels.get("method") == "chat_stream"
+                ):
+                    return sample.value
+        return 0
+
+    before_count = get_count()
+
+    fake_stream = FakeStream(["Hello", " World"])
+
+    service.async_client.chat.completions.create = AsyncMock(
+        return_value=fake_stream
+    )
+
+    result = [
+        chunk
+        async for chunk in service.chat_stream(
+            [{"role": "user", "content": "Hi"}]
+        )
+    ]
+
+    after_count = get_count()
+
+    assert result == ["Hello", " World"]
+    assert after_count - before_count == 1
+    fake_stream.close.assert_awaited_once()

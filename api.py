@@ -3,8 +3,9 @@ import json
 import logging
 import uuid
 import asyncio
+
 from app.core.logging_config import setup_logging
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from app.core.request_context import request_id_var
 from app.core.config import settings
 from app.services.llm_service import llm_service
@@ -15,6 +16,12 @@ from contextlib import asynccontextmanager
 from app.core.redis_client import redis_client
 from app.sessions.manager import LockRenewalError
 from starlette.types import ASGIApp, Scope, Receive, Send, Message
+from app.core.metrics import (
+    HTTP_REQUESTS_TOTAL,
+    HTTP_REQUEST_DURATION,
+    HTTP_REQUESTS_IN_PROGRESS,
+    get_metrics,
+)
 
 
 @asynccontextmanager
@@ -74,6 +81,89 @@ class RequestIDMiddleware:
 app.add_middleware(RequestIDMiddleware)
 
 
+class PrometheusMiddleware:
+    """纯 ASGI Prometheus 监控中间件，支持 SSE 流式响应。"""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        # 不统计监控端点自身
+        if scope.get("path") == "/metrics":
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "UNKNOWN")
+        route = "unmatched"
+        status_code = "500"
+        in_progress_endpoint = None
+
+        start_time = time.perf_counter()
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal route, status_code, in_progress_endpoint
+
+            if message["type"] == "http.response.start":
+                status_code = str(message["status"])
+
+                # 获取 FastAPI 匹配后的路由模板
+                matched_route = scope.get("route")
+
+                if matched_route is not None:
+                    route = getattr(
+                        matched_route,
+                        "path",
+                        "unmatched",
+                    )
+
+                # 只增加一次，使用最终路由标签
+                if in_progress_endpoint is None:
+                    in_progress_endpoint = route
+
+                    HTTP_REQUESTS_IN_PROGRESS.labels(
+                        method=method,
+                        endpoint=in_progress_endpoint,
+                    ).inc()
+
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+
+        finally:
+            duration = time.perf_counter() - start_time
+
+            # 如果请求在响应开始前就异常退出，
+            # 仍然记录请求，但不对 Gauge 做减法。
+            if in_progress_endpoint is not None:
+                HTTP_REQUESTS_IN_PROGRESS.labels(
+                    method=method,
+                    endpoint=in_progress_endpoint,
+                ).dec()
+
+            HTTP_REQUESTS_TOTAL.labels(
+                method=method,
+                endpoint=route,
+                status_code=status_code,
+            ).inc()
+
+            HTTP_REQUEST_DURATION.labels(
+                method=method,
+                endpoint=route,
+            ).observe(duration)
+
+
+app.add_middleware(PrometheusMiddleware)
+
 logger = logging.getLogger(__name__)
 logger.info("LLM API 服务初始化完成")
 
@@ -100,6 +190,16 @@ async def global_exception_handler(request: Request, exc: Exception):
 @app.get("/")
 def home():
     return {"message": "Welcome to my LLM API Service!", "status": "running"}
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    data, content_type = get_metrics()
+
+    return Response(
+        content=data,
+        media_type=content_type,
+    )
 
 
 @app.get("/health")
