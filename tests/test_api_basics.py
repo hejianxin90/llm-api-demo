@@ -163,11 +163,13 @@ from app.sessions.manager import session_manager
 async def test_chat_success(test_session, monkeypatch):
     """测试普通聊天接口成功调用模型并保存对话历史。"""
 
-    mock_chat = AsyncMock(return_value="这是模拟的 AI 回复")
+    mock_chat = AsyncMock(
+        return_value=("这是模拟的 AI 回复", 0.001)
+    )
 
     monkeypatch.setattr(
         llm_service,
-        "chat_async",
+        "chat_async_with_cost",
         mock_chat,
     )
 
@@ -320,7 +322,7 @@ async def test_chat_model_error(test_session, monkeypatch):
 
     monkeypatch.setattr(
         llm_service,
-        "chat_async",
+        "chat_async_with_cost",
         raise_model_error,
     )
 
@@ -345,7 +347,7 @@ async def test_chat_model_error(test_session, monkeypatch):
 async def test_chat_stream_success(test_session, monkeypatch):
     """测试流式聊天接口正常返回并保存 assistant 消息。"""
 
-    async def fake_chat_stream(messages):
+    async def fake_chat_stream(messages, on_cost=None):
         yield "你好，"
         yield "这是测试回复。"
 
@@ -393,7 +395,7 @@ async def test_chat_stream_success(test_session, monkeypatch):
 async def test_chat_stream_model_error(test_session, monkeypatch):
     """测试流式聊天接口模型调用失败时发送 SSE error，并回滚用户消息。"""
 
-    async def raise_model_error(messages):
+    async def raise_model_error(messages, on_cost=None):
         yield "这段内容不会被正常输出"
         raise RuntimeError("模拟 DeepSeek 流式调用异常")
 
@@ -533,11 +535,11 @@ async def test_chat_creates_session_when_session_id_missing(monkeypatch):
     """测试普通聊天接口在没有 session_id 时自动创建会话。"""
 
     async def fake_chat_async(messages):
-        return "这是自动创建会话的测试回复"
+        return "这是自动创建会话的测试回复", 0.001
 
     monkeypatch.setattr(
         llm_service,
-        "chat_async",
+        "chat_async_with_cost",
         fake_chat_async,
     )
 
@@ -581,7 +583,7 @@ async def test_chat_creates_session_when_session_id_missing(monkeypatch):
 async def test_chat_stream_creates_session_when_session_id_missing(monkeypatch):
     """测试流式聊天接口在没有 session_id 时自动创建会话。"""
 
-    async def fake_chat_stream(messages):
+    async def fake_chat_stream(messages, on_cost=None):
         yield "这是"
         yield "自动创建会话的流式回复"
 
@@ -623,7 +625,7 @@ async def test_chat_rollback_failure(test_session, monkeypatch, caplog):
 
     monkeypatch.setattr(
         llm_service,
-        "chat_async",
+        "chat_async_with_cost",
         raise_model_error,
     )
 
@@ -682,7 +684,7 @@ async def test_chat_stream_cancelled_error(
 ):
     """测试流式生成器收到取消信号时记录日志并重新抛出。"""
 
-    async def cancelled_stream(messages):
+    async def cancelled_stream(messages, on_cost=None):
         raise asyncio.CancelledError()
         yield
 

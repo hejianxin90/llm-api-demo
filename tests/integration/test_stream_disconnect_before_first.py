@@ -24,7 +24,7 @@ async def test_stream_disconnect_before_first(
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
-    async def fake_chat_stream(messages):
+    async def fake_chat_stream(messages, on_cost=None):
         """模拟模型尚未输出内容时一直等待。"""
         started.set()
 

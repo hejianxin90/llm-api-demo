@@ -44,11 +44,11 @@ class LLMService:
         return morning_peak or afternoon_peak
 
     @staticmethod
-    def _record_usage(usage) -> None:
+    def _record_usage(usage, model: str) -> float:
         """记录模型返回的 Token 用量。"""
 
         if usage is None:
-            return
+            return 0.0
 
         prompt_tokens = getattr(usage, "prompt_tokens", None)
         completion_tokens = getattr(usage, "completion_tokens", None)
@@ -88,30 +88,40 @@ class LLMService:
             if is_peak
             else settings.llm_output_price_off_peak
         )
-
+        total_cost = 0.0
         # 缓存命中输入成本
         if isinstance(cache_hit_tokens, int) and cache_hit_tokens > 0:
             cost = cache_hit_tokens * cache_hit_price / 1_000_000
+            total_cost += cost
+
             LLM_COST_TOTAL.labels(
                 cost_type="input_cache_hit",
                 currency="CNY",
+                model=model,
             ).inc(cost)
 
         # 缓存未命中输入成本
         if isinstance(cache_miss_tokens, int) and cache_miss_tokens > 0:
             cost = cache_miss_tokens * cache_miss_price / 1_000_000
+            total_cost += cost
+
             LLM_COST_TOTAL.labels(
                 cost_type="input_cache_miss",
                 currency="CNY",
+                model=model,
             ).inc(cost)
 
         # 输出成本
         if isinstance(completion_tokens, int) and completion_tokens > 0:
             cost = completion_tokens * output_price / 1_000_000
+            total_cost += cost
+
             LLM_COST_TOTAL.labels(
                 cost_type="output",
                 currency="CNY",
+                model=model,
             ).inc(cost)
+        return total_cost
 
     def chat(self, messages: list[dict]) -> str:
         """普通非流式模型调用"""
@@ -129,7 +139,10 @@ class LLMService:
                 extra_body={"thinking": {"type": "disabled"}},
             )
 
-            self._record_usage(getattr(response, "usage", None))
+            self._record_usage(
+                getattr(response, "usage", None),
+                model=settings.deepseek_model,
+            )
 
             return response.choices[0].message.content or ""
 
@@ -142,8 +155,11 @@ class LLMService:
                 time.perf_counter() - start_time
             )
 
-    async def chat_async(self, messages: list[dict]) -> str:
-        """异步非流式模型调用"""
+    async def chat_async_with_cost(
+        self,
+        messages: list[dict],
+    ) -> tuple[str, float]:
+        """异步非流式模型调用，同时返回本次请求成本。"""
 
         start_time = time.perf_counter()
         method = "chat_async"
@@ -158,9 +174,13 @@ class LLMService:
                 extra_body={"thinking": {"type": "disabled"}},
             )
 
-            self._record_usage(getattr(response, "usage", None))
+            cost = self._record_usage(
+                getattr(response, "usage", None),
+                model=settings.deepseek_model,
+            )
 
-            return response.choices[0].message.content or ""
+            answer = response.choices[0].message.content or ""
+            return answer, cost
 
         except Exception:
             LLM_ERRORS_TOTAL.labels(method=method).inc()
@@ -171,7 +191,17 @@ class LLMService:
                 time.perf_counter() - start_time
             )
 
-    async def chat_stream(self, messages: list[dict]):
+    async def chat_async(self, messages: list[dict]) -> str:
+        """异步非流式模型调用，保持原有字符串返回格式。"""
+
+        answer, _ = await self.chat_async_with_cost(messages)
+        return answer
+
+    async def chat_stream(
+        self,
+        messages: list[dict],
+        on_cost=None,
+    ):
         """异步流式模型调用"""
 
         start_time = time.perf_counter()
@@ -193,7 +223,13 @@ class LLMService:
                     usage = getattr(chunk, "usage", None)
 
                     if usage is not None:
-                        self._record_usage(usage)
+                        request_cost = self._record_usage(
+                            usage,
+                            model=settings.deepseek_model,
+                        )
+
+                        if on_cost is not None:
+                            on_cost(request_cost)
 
                     # 最后的 usage chunk 可能没有 choices
                     choices = getattr(chunk, "choices", None)

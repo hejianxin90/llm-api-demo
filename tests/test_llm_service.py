@@ -1,6 +1,7 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 from unittest.mock import patch
 import pytest
+from app.core.config import settings
 
 from app.services.llm_service import LLMService
 from app.core.metrics import (
@@ -169,22 +170,28 @@ def test_record_usage():
     before_cost_hit = LLM_COST_TOTAL.labels(
         cost_type="input_cache_hit",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     before_cost_miss = LLM_COST_TOTAL.labels(
         cost_type="input_cache_miss",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     before_cost_output = LLM_COST_TOTAL.labels(
         cost_type="output",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     from unittest.mock import patch
 
     with patch.object(LLMService, "_is_peak_hours", return_value=False):
-        LLMService._record_usage(usage)
+        LLMService._record_usage(
+            usage,
+            model=settings.deepseek_model,
+        )
 
     after_input = LLM_TOKENS_TOTAL.labels(direction="input")._value.get()
 
@@ -195,16 +202,19 @@ def test_record_usage():
     after_cost_hit = LLM_COST_TOTAL.labels(
         cost_type="input_cache_hit",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     after_cost_miss = LLM_COST_TOTAL.labels(
         cost_type="input_cache_miss",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     after_cost_output = LLM_COST_TOTAL.labels(
         cost_type="output",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     assert after_cost_hit - before_cost_hit == pytest.approx(0.0000012)
@@ -227,34 +237,43 @@ def test_record_usage_peak_hours():
     before_hit = LLM_COST_TOTAL.labels(
         cost_type="input_cache_hit",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     before_miss = LLM_COST_TOTAL.labels(
         cost_type="input_cache_miss",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     before_output = LLM_COST_TOTAL.labels(
         cost_type="output",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     with patch.object(LLMService, "_is_peak_hours", return_value=True):
-        LLMService._record_usage(usage)
+        LLMService._record_usage(
+            usage,
+            model=settings.deepseek_model,
+        )
 
     after_hit = LLM_COST_TOTAL.labels(
         cost_type="input_cache_hit",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     after_miss = LLM_COST_TOTAL.labels(
         cost_type="input_cache_miss",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     after_output = LLM_COST_TOTAL.labels(
         cost_type="output",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     assert after_hit - before_hit == pytest.approx(0.0000024)
@@ -508,34 +527,43 @@ def test_record_usage_without_cache_tokens():
     before_hit = LLM_COST_TOTAL.labels(
         cost_type="input_cache_hit",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     before_miss = LLM_COST_TOTAL.labels(
         cost_type="input_cache_miss",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     before_output = LLM_COST_TOTAL.labels(
         cost_type="output",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     with patch.object(LLMService, "_is_peak_hours", return_value=False):
-        LLMService._record_usage(usage)
+        LLMService._record_usage(
+            usage,
+            model=settings.deepseek_model,
+        )
 
     after_hit = LLM_COST_TOTAL.labels(
         cost_type="input_cache_hit",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     after_miss = LLM_COST_TOTAL.labels(
         cost_type="input_cache_miss",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     after_output = LLM_COST_TOTAL.labels(
         cost_type="output",
         currency="CNY",
+        model=settings.deepseek_model,
     )._value.get()
 
     assert after_hit - before_hit == 0

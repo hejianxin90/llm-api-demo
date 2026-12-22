@@ -270,6 +270,24 @@ class SessionManager:
             settings.session_ttl,
         )
 
+
+    async def add_session_cost(
+        self,
+        session_id: str,
+        cost: float,
+    ) -> None:
+        """累计 Session 的 LLM 成本，并刷新 TTL。"""
+
+        if cost <= 0:
+            return
+
+        key = f"session_cost:{session_id}"
+
+        async with redis_client.pipeline(transaction=True) as pipe:
+            pipe.incrbyfloat(key, cost)
+            pipe.expire(key, settings.session_ttl)
+            await pipe.execute()
+
     async def remove_last_message(self, session_id: str):
         """删除会话中的最后一条消息"""
 
@@ -325,12 +343,14 @@ class SessionManager:
                 await pipe.execute()
 
     async def delete_session(self, session_id: str) -> bool:
-        """删除一个会话"""
+        """删除一个会话及其成本记录"""
 
-        result = await redis_client.delete(f"session:{session_id}")
+        result = await redis_client.delete(
+            f"session:{session_id}",
+            f"session_cost:{session_id}",
+        )
 
         return result > 0
-
 
 # 创建全局会话管理器
 session_manager = SessionManager()

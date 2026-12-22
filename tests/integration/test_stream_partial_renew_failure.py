@@ -22,7 +22,7 @@ async def test_stream_partial_renew_failure(test_session):
         raise RuntimeError("模拟流式输出期间 Redis 锁续期失败")
 
     # 模拟模型先输出一段内容，再等待取消
-    async def fake_chat_stream(messages):
+    async def fake_chat_stream(messages, on_cost=None):
         yield "这是已经发送的部分内容"
 
         # 确保第一段内容已经交给 SSE 发送流程

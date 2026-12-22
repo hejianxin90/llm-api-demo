@@ -64,5 +64,5 @@ LLM_CACHE_TOKENS_TOTAL = Counter(
 LLM_COST_TOTAL = Counter(
     "llm_cost_total",
     "Total cost of LLM requests",
-    ["cost_type", "currency"],
+    ["cost_type", "currency", "model"],
 )

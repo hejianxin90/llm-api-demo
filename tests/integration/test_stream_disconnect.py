@@ -18,7 +18,7 @@ async def test_stream_disconnect(test_session, live_server, monkeypatch):
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
-    async def fake_chat_stream(messages):
+    async def fake_chat_stream(messages, on_cost=None):
         try:
             started.set()
             yield "这是模拟的第一段回答。"

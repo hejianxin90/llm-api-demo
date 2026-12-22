@@ -281,7 +281,7 @@ async def chat(request: ChatRequest):
             )
 
             try:
-                answer = await llm_service.chat_async(messages)
+                answer, request_cost = await llm_service.chat_async_with_cost(messages)
 
             except Exception:
                 # 仅模型调用失败时，回滚本次 user 消息
@@ -338,6 +338,18 @@ async def chat(request: ChatRequest):
                 "assistant",
                 answer,
             )
+
+            try:
+                await session_manager.add_session_cost(
+                    session_id,
+                    request_cost,
+                )
+            except Exception:
+                logger.exception(
+                    "记录 Session 成本失败，session_id=%s，request_cost=%s",
+                    session_id,
+                    request_cost,
+                )
 
             # 7. 裁剪历史消息
             await session_manager.trim_messages(session_id)
@@ -404,6 +416,11 @@ async def chat_stream(request: ChatRequest):
         logger.info("流式生成器启动，session_id=%s", session_id)
 
         full_answer = ""
+        request_cost = 0.0
+
+        def capture_cost(cost: float):
+            nonlocal request_cost
+            request_cost += cost
 
         try:
             # 锁的生命周期覆盖整个 SSE 流式处理过程
@@ -420,7 +437,10 @@ async def chat_stream(request: ChatRequest):
 
                 try:
                     # 开启 DeepSeek 流式输出
-                    async for content in llm_service.chat_stream(messages):
+                    async for content in llm_service.chat_stream(
+                        messages,
+                        on_cost=capture_cost,
+                    ):
                         full_answer += content
 
                         data = json.dumps(
@@ -436,6 +456,19 @@ async def chat_stream(request: ChatRequest):
                     )
 
                     await session_manager.trim_messages(session_id)
+
+                    # 累计当前 Session 的模型成本
+                    try:
+                        await session_manager.add_session_cost(
+                            session_id,
+                            request_cost,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "记录流式 Session 成本失败，session_id=%s，request_cost=%s",
+                            session_id,
+                            request_cost,
+                        )
 
                     logger.info(
                         "流式模型调用成功，session_id=%s",

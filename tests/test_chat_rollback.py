@@ -26,7 +26,7 @@ async def test_chat_rollback(test_session):
     # 模拟模型调用失败
     with patch.object(
         llm_service,
-        "chat_async",
+        "chat_async_with_cost",
         new_callable=AsyncMock,
     ) as mock_chat:
 

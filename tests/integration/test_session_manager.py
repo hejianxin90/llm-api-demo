@@ -1,4 +1,3 @@
-
 import pytest
 from app.core.config import settings
 from app.core.redis_client import redis_client
@@ -92,18 +91,30 @@ async def test_remove_last_message(test_session):
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_delete_session(test_session):
-    """删除会话后，Redis 中不再存在对应数据。"""
+    """删除会话后，Redis 中的会话数据和成本记录都应被删除。"""
+
+    # 模拟已有的 Session 成本记录
+    await redis_client.set(
+        f"session_cost:{test_session}",
+        "0.001",
+    )
 
     result = await session_manager.delete_session(test_session)
 
     assert result is True
 
-    exists = await redis_client.exists(f"session:{test_session}")
+    session_exists = await redis_client.exists(f"session:{test_session}")
+    cost_exists = await redis_client.exists(f"session_cost:{test_session}")
 
-    assert exists == 0
+    assert session_exists == 0
+    assert cost_exists == 0
 
-    # 避免 fixture 清理阶段受到影响
-    await redis_client.delete(f"session:{test_session}")
+    # 清理测试数据
+    await redis_client.delete(
+        f"session:{test_session}",
+        f"session_cost:{test_session}",
+    )
+
 
 @pytest.mark.integration
 @pytest.mark.asyncio
@@ -171,6 +182,7 @@ async def test_remove_message(test_session):
         "content": "你好",
     }
 
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_add_message_refreshes_ttl(test_session):
@@ -197,13 +209,12 @@ async def test_add_message_refreshes_ttl(test_session):
     assert new_ttl > old_ttl
     assert new_ttl <= settings.session_ttl
 
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_delete_nonexistent_session():
     """删除不存在的会话应返回 False。"""
-    result = await session_manager.delete_session(
-        "nonexistent-session-id"
-    )
+    result = await session_manager.delete_session("nonexistent-session-id")
 
     assert result is False
 
@@ -218,3 +229,42 @@ async def test_remove_last_message_preserves_system(test_session):
 
     assert len(messages) == 1
     assert messages[0]["role"] == "system"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_add_session_cost_accumulates_and_refreshes_ttl(test_session):
+    """Session 成本应正确累加，并刷新 TTL。"""
+
+    key = f"session_cost:{test_session}"
+
+    await session_manager.add_session_cost(test_session, 0.001)
+
+    first_cost = float(await redis_client.get(key))
+    assert first_cost == pytest.approx(0.001)
+
+    # 缩短成本记录 TTL，方便验证刷新行为
+    await redis_client.expire(key, 5)
+    old_ttl = await redis_client.ttl(key)
+
+    await session_manager.add_session_cost(test_session, 0.002)
+
+    total_cost = float(await redis_client.get(key))
+    new_ttl = await redis_client.ttl(key)
+
+    assert total_cost == pytest.approx(0.003)
+    assert new_ttl > old_ttl
+    assert new_ttl <= settings.session_ttl
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_add_session_cost_ignores_non_positive_cost(test_session):
+    """成本小于或等于 0 时，不应创建成本记录。"""
+
+    key = f"session_cost:{test_session}"
+
+    await session_manager.add_session_cost(test_session, 0)
+    assert await redis_client.exists(key) == 0
+
+    await session_manager.add_session_cost(test_session, -0.001)
+    assert await redis_client.exists(key) == 0
