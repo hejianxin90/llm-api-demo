@@ -270,7 +270,6 @@ class SessionManager:
             settings.session_ttl,
         )
 
-
     async def add_session_cost(
         self,
         session_id: str,
@@ -297,6 +296,21 @@ class SessionManager:
 
         if len(messages) > 1:
             await redis_client.rpop(key)
+
+    async def get_session_cost(
+        self,
+        session_id: str,
+    ) -> float:
+        """获取 Session 的累计 LLM 成本。"""
+
+        key = f"session_cost:{session_id}"
+
+        cost = await redis_client.get(key)
+
+        if cost is None:
+            return 0.0
+
+        return float(cost)
 
     async def remove_message(
         self,
@@ -351,6 +365,7 @@ class SessionManager:
         )
 
         return result > 0
+
 
 # 创建全局会话管理器
 session_manager = SessionManager()

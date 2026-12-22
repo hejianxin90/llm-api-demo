@@ -256,6 +256,7 @@ async def test_add_session_cost_accumulates_and_refreshes_ttl(test_session):
     assert new_ttl > old_ttl
     assert new_ttl <= settings.session_ttl
 
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_add_session_cost_ignores_non_positive_cost(test_session):
@@ -268,3 +269,24 @@ async def test_add_session_cost_ignores_non_positive_cost(test_session):
 
     await session_manager.add_session_cost(test_session, -0.001)
     assert await redis_client.exists(key) == 0
+
+
+@pytest.mark.asyncio
+async def test_get_session_cost_returns_accumulated_cost(test_session):
+    """测试获取 Session 累计成本"""
+
+    await session_manager.add_session_cost(test_session, 0.001)
+    await session_manager.add_session_cost(test_session, 0.002)
+
+    cost = await session_manager.get_session_cost(test_session)
+
+    assert cost == pytest.approx(0.003)
+
+
+@pytest.mark.asyncio
+async def test_get_session_cost_returns_zero_when_missing(test_session):
+    """测试没有成本记录时返回 0.0"""
+
+    cost = await session_manager.get_session_cost(test_session)
+
+    assert cost == 0.0

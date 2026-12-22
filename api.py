@@ -233,6 +233,39 @@ async def clear_session(session_id: str):
     }
 
 
+@app.get("/sessions/{session_id}/cost")
+async def get_session_cost(session_id: str):
+    """查询指定 Session 的累计 LLM 成本"""
+
+    # 先检查 Session 是否存在
+    try:
+        await session_manager.get_messages(session_id)
+    except ValueError:
+        logger.warning(
+            "尝试查询不存在的会话成本，session_id=%s",
+            session_id,
+        )
+        raise HTTPException(
+            status_code=404,
+            detail="会话不存在",
+        )
+
+    # 查询累计成本
+    cost = await session_manager.get_session_cost(session_id)
+
+    logger.info(
+        "查询会话成本成功，session_id=%s，cost=%s CNY",
+        session_id,
+        cost,
+    )
+
+    return {
+        "session_id": session_id,
+        "cost": cost,
+        "currency": "CNY",
+    }
+
+
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest):
     start_time = time.perf_counter()
