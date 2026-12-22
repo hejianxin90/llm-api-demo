@@ -1,13 +1,16 @@
 import time
 
 from openai import OpenAI, AsyncOpenAI
-
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from app.core.config import settings
 from app.core.metrics import (
-    LLM_REQUESTS_TOTAL,
-    LLM_REQUEST_DURATION,
+    LLM_CACHE_TOKENS_TOTAL,
     LLM_ERRORS_TOTAL,
+    LLM_REQUEST_DURATION,
+    LLM_REQUESTS_TOTAL,
     LLM_TOKENS_TOTAL,
+    LLM_COST_TOTAL,
 )
 
 
@@ -26,6 +29,21 @@ class LLMService:
         )
 
     @staticmethod
+    def _is_peak_hours() -> bool:
+        """判断当前是否处于 DeepSeek 高峰计费时段（北京时间）。"""
+
+        now = datetime.now(ZoneInfo("Asia/Shanghai"))
+
+        # 周一至周五：09:00–12:00、14:00–18:00
+        if now.weekday() >= 5:
+            return False
+
+        morning_peak = 9 <= now.hour < 12
+        afternoon_peak = 14 <= now.hour < 18
+
+        return morning_peak or afternoon_peak
+
+    @staticmethod
     def _record_usage(usage) -> None:
         """记录模型返回的 Token 用量。"""
 
@@ -35,13 +53,65 @@ class LLMService:
         prompt_tokens = getattr(usage, "prompt_tokens", None)
         completion_tokens = getattr(usage, "completion_tokens", None)
 
+        cache_hit_tokens = getattr(usage, "prompt_cache_hit_tokens", None)
+        cache_miss_tokens = getattr(usage, "prompt_cache_miss_tokens", None)
+
         if isinstance(prompt_tokens, int) and prompt_tokens > 0:
             LLM_TOKENS_TOTAL.labels(direction="input").inc(prompt_tokens)
 
         if isinstance(completion_tokens, int) and completion_tokens > 0:
-            LLM_TOKENS_TOTAL.labels(direction="output").inc(
-                completion_tokens
-            )
+            LLM_TOKENS_TOTAL.labels(direction="output").inc(completion_tokens)
+
+        if isinstance(cache_hit_tokens, int) and cache_hit_tokens > 0:
+            LLM_CACHE_TOKENS_TOTAL.labels(cache_type="hit").inc(cache_hit_tokens)
+
+        if isinstance(cache_miss_tokens, int) and cache_miss_tokens > 0:
+            LLM_CACHE_TOKENS_TOTAL.labels(cache_type="miss").inc(cache_miss_tokens)
+
+        # 根据请求发生时的峰谷时段选择价格
+        is_peak = LLMService._is_peak_hours()
+
+        cache_hit_price = (
+            settings.llm_cache_hit_price_peak
+            if is_peak
+            else settings.llm_cache_hit_price_off_peak
+        )
+
+        cache_miss_price = (
+            settings.llm_cache_miss_price_peak
+            if is_peak
+            else settings.llm_cache_miss_price_off_peak
+        )
+
+        output_price = (
+            settings.llm_output_price_peak
+            if is_peak
+            else settings.llm_output_price_off_peak
+        )
+
+        # 缓存命中输入成本
+        if isinstance(cache_hit_tokens, int) and cache_hit_tokens > 0:
+            cost = cache_hit_tokens * cache_hit_price / 1_000_000
+            LLM_COST_TOTAL.labels(
+                cost_type="input_cache_hit",
+                currency="CNY",
+            ).inc(cost)
+
+        # 缓存未命中输入成本
+        if isinstance(cache_miss_tokens, int) and cache_miss_tokens > 0:
+            cost = cache_miss_tokens * cache_miss_price / 1_000_000
+            LLM_COST_TOTAL.labels(
+                cost_type="input_cache_miss",
+                currency="CNY",
+            ).inc(cost)
+
+        # 输出成本
+        if isinstance(completion_tokens, int) and completion_tokens > 0:
+            cost = completion_tokens * output_price / 1_000_000
+            LLM_COST_TOTAL.labels(
+                cost_type="output",
+                currency="CNY",
+            ).inc(cost)
 
     def chat(self, messages: list[dict]) -> str:
         """普通非流式模型调用"""

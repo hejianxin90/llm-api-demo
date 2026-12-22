@@ -1,7 +1,6 @@
 from prometheus_client import Counter, Gauge, Histogram, generate_latest
 from prometheus_client import CONTENT_TYPE_LATEST
 
-
 # HTTP 请求总数
 HTTP_REQUESTS_TOTAL = Counter(
     "http_requests_total",
@@ -55,4 +54,15 @@ LLM_TOKENS_TOTAL = Counter(
     "llm_tokens_total",
     "Total number of LLM tokens consumed",
     ["direction"],
+)
+
+LLM_CACHE_TOKENS_TOTAL = Counter(
+    "llm_cache_tokens_total",
+    "Total number of cached and uncached input tokens",
+    ["cache_type"],
+)
+LLM_COST_TOTAL = Counter(
+    "llm_cost_total",
+    "Total cost of LLM requests",
+    ["cost_type", "currency"],
 )

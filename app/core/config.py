@@ -12,6 +12,14 @@ class Settings(BaseSettings):
     deepseek_model: str
     redis_url: str = "redis://redis:6379/0"
     session_ttl: int = 86400
+    llm_cache_hit_price_off_peak: float = 0.02
+    llm_cache_hit_price_peak: float = 0.04
+
+    llm_cache_miss_price_off_peak: float = 1.00
+    llm_cache_miss_price_peak: float = 2.00
+
+    llm_output_price_off_peak: float = 4.00
+    llm_output_price_peak: float = 8.00
     system_prompt: str = (
         "你是一名资深云计算和 Kubernetes 架构师，"
         "请使用中文回答。"

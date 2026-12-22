@@ -1,6 +1,5 @@
 from unittest.mock import AsyncMock, MagicMock, patch
-
-
+from unittest.mock import patch
 import pytest
 
 from app.services.llm_service import LLMService
@@ -9,6 +8,8 @@ from app.core.metrics import (
     LLM_REQUESTS_TOTAL,
     LLM_ERRORS_TOTAL,
     LLM_REQUEST_DURATION,
+    LLM_CACHE_TOKENS_TOTAL,
+    LLM_COST_TOTAL,
 )
 
 
@@ -153,20 +154,112 @@ def test_record_usage():
     usage = MagicMock(
         prompt_tokens=100,
         completion_tokens=50,
+        prompt_cache_hit_tokens=60,
+        prompt_cache_miss_tokens=40,
     )
 
     before_input = LLM_TOKENS_TOTAL.labels(direction="input")._value.get()
 
     before_output = LLM_TOKENS_TOTAL.labels(direction="output")._value.get()
 
-    LLMService._record_usage(usage)
+    before_hit = LLM_CACHE_TOKENS_TOTAL.labels(cache_type="hit")._value.get()
+
+    before_miss = LLM_CACHE_TOKENS_TOTAL.labels(cache_type="miss")._value.get()
+
+    before_cost_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+    )._value.get()
+
+    before_cost_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+    )._value.get()
+
+    before_cost_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+    )._value.get()
+
+    from unittest.mock import patch
+
+    with patch.object(LLMService, "_is_peak_hours", return_value=False):
+        LLMService._record_usage(usage)
 
     after_input = LLM_TOKENS_TOTAL.labels(direction="input")._value.get()
 
     after_output = LLM_TOKENS_TOTAL.labels(direction="output")._value.get()
+    after_hit = LLM_CACHE_TOKENS_TOTAL.labels(cache_type="hit")._value.get()
 
+    after_miss = LLM_CACHE_TOKENS_TOTAL.labels(cache_type="miss")._value.get()
+    after_cost_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+    )._value.get()
+
+    after_cost_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+    )._value.get()
+
+    after_cost_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+    )._value.get()
+
+    assert after_cost_hit - before_cost_hit == pytest.approx(0.0000012)
+    assert after_cost_miss - before_cost_miss == pytest.approx(0.00004)
+    assert after_cost_output - before_cost_output == pytest.approx(0.0002)
+    assert after_hit - before_hit == 60
+    assert after_miss - before_miss == 40
     assert after_input - before_input == 100
     assert after_output - before_output == 50
+
+
+def test_record_usage_peak_hours():
+    usage = MagicMock(
+        prompt_tokens=100,
+        completion_tokens=50,
+        prompt_cache_hit_tokens=60,
+        prompt_cache_miss_tokens=40,
+    )
+
+    before_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+    )._value.get()
+
+    before_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+    )._value.get()
+
+    before_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+    )._value.get()
+
+    with patch.object(LLMService, "_is_peak_hours", return_value=True):
+        LLMService._record_usage(usage)
+
+    after_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+    )._value.get()
+
+    after_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+    )._value.get()
+
+    after_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+    )._value.get()
+
+    assert after_hit - before_hit == pytest.approx(0.0000024)
+    assert after_miss - before_miss == pytest.approx(0.00008)
+    assert after_output - before_output == pytest.approx(0.0004)
 
 
 def test_chat_increments_request_counter(service):
@@ -373,6 +466,7 @@ async def test_chat_async_records_request_duration(service):
     assert result == "Hello"
     assert after_count - before_count == 1
 
+
 @pytest.mark.asyncio
 async def test_chat_stream_records_request_duration(service):
     def get_count():
@@ -389,15 +483,11 @@ async def test_chat_stream_records_request_duration(service):
 
     fake_stream = FakeStream(["Hello", " World"])
 
-    service.async_client.chat.completions.create = AsyncMock(
-        return_value=fake_stream
-    )
+    service.async_client.chat.completions.create = AsyncMock(return_value=fake_stream)
 
     result = [
         chunk
-        async for chunk in service.chat_stream(
-            [{"role": "user", "content": "Hi"}]
-        )
+        async for chunk in service.chat_stream([{"role": "user", "content": "Hi"}])
     ]
 
     after_count = get_count()
@@ -405,3 +495,49 @@ async def test_chat_stream_records_request_duration(service):
     assert result == ["Hello", " World"]
     assert after_count - before_count == 1
     fake_stream.close.assert_awaited_once()
+
+
+def test_record_usage_without_cache_tokens():
+    usage = MagicMock(
+        prompt_tokens=100,
+        completion_tokens=50,
+        prompt_cache_hit_tokens=None,
+        prompt_cache_miss_tokens=None,
+    )
+
+    before_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+    )._value.get()
+
+    before_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+    )._value.get()
+
+    before_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+    )._value.get()
+
+    with patch.object(LLMService, "_is_peak_hours", return_value=False):
+        LLMService._record_usage(usage)
+
+    after_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+    )._value.get()
+
+    after_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+    )._value.get()
+
+    after_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+    )._value.get()
+
+    assert after_hit - before_hit == 0
+    assert after_miss - before_miss == 0
+    assert after_output - before_output == pytest.approx(0.0002)
