@@ -1,6 +1,7 @@
 from pydantic import AnyUrl
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -20,10 +21,13 @@ class Settings(BaseSettings):
 
     llm_output_price_off_peak: float = 4.00
     llm_output_price_peak: float = 8.00
-    system_prompt: str = (
-        "你是一名资深云计算和 Kubernetes 架构师，"
-        "请使用中文回答。"
-    )
+
+    llm_request_timeout: float = 30.0
+    llm_max_retries: int = 2
+    llm_retry_base_delay: float = 0.5
+    llm_retry_max_delay: float = 2.0
+
+    system_prompt: str = "你是一名资深云计算和 Kubernetes 架构师，" "请使用中文回答。"
 
 
 settings = Settings()

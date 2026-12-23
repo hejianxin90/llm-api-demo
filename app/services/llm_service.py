@@ -1,5 +1,5 @@
 import time
-
+from app.services.retry import run_with_retry, run_with_retry_sync
 from openai import OpenAI, AsyncOpenAI
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -11,6 +11,9 @@ from app.core.metrics import (
     LLM_REQUESTS_TOTAL,
     LLM_TOKENS_TOTAL,
     LLM_COST_TOTAL,
+    LLM_REQUEST_RETRIES,
+    LLM_REQUEST_TIMEOUTS,
+    LLM_REQUEST_FAILURES,
 )
 
 
@@ -20,13 +23,22 @@ class LLMService:
         self.client = OpenAI(
             api_key=settings.deepseek_api_key,
             base_url=str(settings.deepseek_base_url),
+            timeout=settings.llm_request_timeout,
+            max_retries=0,
         )
 
         # 流式聊天：异步客户端
         self.async_client = AsyncOpenAI(
             api_key=settings.deepseek_api_key,
             base_url=str(settings.deepseek_base_url),
+            timeout=settings.llm_request_timeout,
+            max_retries=0,
         )
+
+        # 初始化可靠性指标
+        LLM_REQUEST_RETRIES.labels(model=settings.deepseek_model)
+        LLM_REQUEST_TIMEOUTS.labels(model=settings.deepseek_model)
+        LLM_REQUEST_FAILURES.labels(model=settings.deepseek_model)
 
     @staticmethod
     def _is_peak_hours() -> bool:
@@ -132,11 +144,29 @@ class LLMService:
         LLM_REQUESTS_TOTAL.labels(method=method).inc()
 
         try:
-            response = self.client.chat.completions.create(
-                model=settings.deepseek_model,
-                messages=messages,
-                stream=False,
-                extra_body={"thinking": {"type": "disabled"}},
+
+            def operation():
+                return self.client.chat.completions.create(
+                    model=settings.deepseek_model,
+                    messages=messages,
+                    stream=False,
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
+
+            response = run_with_retry_sync(
+                operation,
+                max_retries=settings.llm_max_retries,
+                base_delay=settings.llm_retry_base_delay,
+                max_delay=settings.llm_retry_max_delay,
+                on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
+                    model=settings.deepseek_model,
+                ).inc(),
+                on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
+                    model=settings.deepseek_model,
+                ).inc(),
+                on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
+                    model=settings.deepseek_model,
+                ).inc(),
             )
 
             self._record_usage(
@@ -167,11 +197,29 @@ class LLMService:
         LLM_REQUESTS_TOTAL.labels(method=method).inc()
 
         try:
-            response = await self.async_client.chat.completions.create(
-                model=settings.deepseek_model,
-                messages=messages,
-                stream=False,
-                extra_body={"thinking": {"type": "disabled"}},
+
+            async def operation():
+                return await self.async_client.chat.completions.create(
+                    model=settings.deepseek_model,
+                    messages=messages,
+                    stream=False,
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
+
+            response = await run_with_retry(
+                operation,
+                max_retries=settings.llm_max_retries,
+                base_delay=settings.llm_retry_base_delay,
+                max_delay=settings.llm_retry_max_delay,
+                on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
+                    model=settings.deepseek_model,
+                ).inc(),
+                on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
+                    model=settings.deepseek_model,
+                ).inc(),
+                on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
+                    model=settings.deepseek_model,
+                ).inc(),
             )
 
             cost = self._record_usage(
@@ -210,12 +258,30 @@ class LLMService:
         LLM_REQUESTS_TOTAL.labels(method=method).inc()
 
         try:
-            stream = await self.async_client.chat.completions.create(
-                model=settings.deepseek_model,
-                messages=messages,
-                stream=True,
-                stream_options={"include_usage": True},
-                extra_body={"thinking": {"type": "disabled"}},
+
+            async def operation():
+                return await self.async_client.chat.completions.create(
+                    model=settings.deepseek_model,
+                    messages=messages,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
+
+            stream = await run_with_retry(
+                operation,
+                max_retries=settings.llm_max_retries,
+                base_delay=settings.llm_retry_base_delay,
+                max_delay=settings.llm_retry_max_delay,
+                on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
+                    model=settings.deepseek_model,
+                ).inc(),
+                on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
+                    model=settings.deepseek_model,
+                ).inc(),
+                on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
+                    model=settings.deepseek_model,
+                ).inc(),
             )
 
             try:

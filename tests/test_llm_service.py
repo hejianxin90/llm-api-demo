@@ -569,3 +569,98 @@ def test_record_usage_without_cache_tokens():
     assert after_hit - before_hit == 0
     assert after_miss - before_miss == 0
     assert after_output - before_output == pytest.approx(0.0002)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_retries_when_stream_creation_fails(service):
+    """创建 stream 失败时，应重试并最终成功。"""
+    from openai import APITimeoutError
+    import httpx
+
+    request = httpx.Request(
+        "POST",
+        "https://api.deepseek.com/chat/completions",
+    )
+    stream = FakeStream(["成功"])
+
+    service.async_client.chat.completions.create = AsyncMock(
+        side_effect=[
+            APITimeoutError(request=request),
+            stream,
+        ]
+    )
+
+    result = [
+        chunk
+        async for chunk in service.chat_stream([{"role": "user", "content": "Hi"}])
+    ]
+
+    assert result == ["成功"]
+    assert service.async_client.chat.completions.create.await_count == 2
+    stream.close.assert_awaited_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_does_not_retry_after_output(service):
+    """已经输出内容后发生异常，不应重新创建 stream。"""
+    stream = FakeStream(
+        ["第一段"],
+        error=RuntimeError("流读取失败"),
+    )
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=stream)
+
+    received = []
+
+    with pytest.raises(RuntimeError, match="流读取失败"):
+        async for chunk in service.chat_stream([{"role": "user", "content": "Hi"}]):
+            received.append(chunk)
+
+    assert received == ["第一段"]
+    service.async_client.chat.completions.create.assert_awaited_once()
+    stream.close.assert_awaited_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_closes_stream_on_cancellation(service):
+    """流式消费被取消时，应关闭底层 stream。"""
+    import asyncio
+
+    started = asyncio.Event()
+
+    class BlockingStream:
+        def __init__(self):
+            self.close = AsyncMock()
+
+        def __aiter__(self):
+            async def generate():
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="第一段"))],
+                    usage=None,
+                )
+                started.set()
+                await asyncio.Event().wait()
+
+            return generate()
+
+    stream = BlockingStream()
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=stream)
+
+    async def consume():
+        async for _ in service.chat_stream([{"role": "user", "content": "Hi"}]):
+            pass
+
+    task = asyncio.create_task(consume())
+
+    await asyncio.wait_for(started.wait(), timeout=3)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    stream.close.assert_awaited_once()
+    service.async_client.chat.completions.create.assert_awaited_once()

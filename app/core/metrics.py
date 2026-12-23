@@ -66,3 +66,22 @@ LLM_COST_TOTAL = Counter(
     "Total cost of LLM requests",
     ["cost_type", "currency", "model"],
 )
+
+
+LLM_REQUEST_RETRIES = Counter(
+    "llm_request_retries_total",
+    "Total number of LLM request retries",
+    ["model"],
+)
+
+LLM_REQUEST_TIMEOUTS = Counter(
+    "llm_request_timeouts_total",
+    "Total number of LLM request timeouts",
+    ["model"],
+)
+
+LLM_REQUEST_FAILURES = Counter(
+    "llm_request_failures_total",
+    "Total number of LLM requests that failed after retry handling",
+    ["model"],
+)
