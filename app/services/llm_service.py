@@ -4,7 +4,7 @@ from openai import OpenAI, AsyncOpenAI
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from app.core.config import settings
-from app.services.concurrency import llm_concurrency_limiter
+from app.services.global_concurrency import global_concurrency_limiter
 from app.core.metrics import (
     LLM_CACHE_TOKENS_TOTAL,
     LLM_ERRORS_TOTAL,
@@ -198,7 +198,7 @@ class LLMService:
         LLM_REQUESTS_TOTAL.labels(method=method).inc()
 
         try:
-            async with llm_concurrency_limiter.acquire():
+            async with global_concurrency_limiter.acquire():
 
                 async def operation():
                     return await self.async_client.chat.completions.create(
@@ -260,7 +260,7 @@ class LLMService:
         LLM_REQUESTS_TOTAL.labels(method=method).inc()
 
         try:
-            async with llm_concurrency_limiter.acquire():
+            async with global_concurrency_limiter.acquire():
 
                 async def operation():
                     return await self.async_client.chat.completions.create(

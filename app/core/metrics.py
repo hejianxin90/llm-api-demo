@@ -1,5 +1,28 @@
-from prometheus_client import Counter, Gauge, Histogram, generate_latest
+import os
+from prometheus_client import (
+    CollectorRegistry,
+    Counter,
+    Gauge,
+    Histogram,
+    generate_latest,
+    multiprocess,
+)
 from prometheus_client import CONTENT_TYPE_LATEST
+
+
+def get_metrics() -> tuple[bytes, str]:
+    """生成 Prometheus 格式的监控指标，支持多进程汇总。"""
+
+    multiprocess_dir = os.getenv("PROMETHEUS_MULTIPROC_DIR")
+
+    if multiprocess_dir:
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+        return generate_latest(registry), CONTENT_TYPE_LATEST
+
+    # 本地开发和单进程测试继续使用默认 registry
+    return generate_latest(), CONTENT_TYPE_LATEST
+
 
 # HTTP 请求总数
 HTTP_REQUESTS_TOTAL = Counter(
@@ -20,12 +43,8 @@ HTTP_REQUESTS_IN_PROGRESS = Gauge(
     "http_requests_in_progress",
     "Number of HTTP requests currently being processed",
     ["method", "endpoint"],
+    multiprocess_mode="livesum",
 )
-
-
-def get_metrics() -> tuple[bytes, str]:
-    """生成 Prometheus 格式的监控指标。"""
-    return generate_latest(), CONTENT_TYPE_LATEST
 
 
 # LLM 模型调用总数
@@ -104,10 +123,32 @@ RATE_LIMIT_BACKEND_ERRORS = Counter(
 LLM_CONCURRENCY_IN_PROGRESS = Gauge(
     "llm_concurrency_in_progress",
     "Number of LLM requests currently holding concurrency slots",
+    multiprocess_mode="livesum",
 )
 
 # LLM 并发等待超时次数
 LLM_CONCURRENCY_WAIT_TIMEOUTS = Counter(
     "llm_concurrency_wait_timeouts_total",
     "Total number of LLM requests that timed out waiting for concurrency slots",
+)
+# Redis 全局并发控制
+LLM_GLOBAL_CONCURRENCY_IN_PROGRESS = Gauge(
+    "llm_global_concurrency_in_progress",
+    "Number of LLM requests holding Redis global concurrency leases",
+    multiprocess_mode="livesum",
+)
+
+LLM_GLOBAL_CONCURRENCY_WAIT_TIMEOUTS = Counter(
+    "llm_global_concurrency_wait_timeouts_total",
+    "Number of LLM requests that timed out waiting for Redis global leases",
+)
+
+LLM_GLOBAL_CONCURRENCY_LEASE_LOSSES = Counter(
+    "llm_global_concurrency_lease_losses_total",
+    "Number of LLM requests that lost their Redis global concurrency leases",
+)
+
+LLM_GLOBAL_CONCURRENCY_BACKEND_ERRORS = Counter(
+    "llm_global_concurrency_backend_errors_total",
+    "Number of Redis errors during global concurrency control",
 )

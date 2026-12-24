@@ -23,6 +23,11 @@ from app.core.metrics import (
     get_metrics,
 )
 from app.services.concurrency import ConcurrencyLimitTimeout
+from app.services.global_concurrency import (
+    GlobalConcurrencyWaitTimeout,
+    GlobalConcurrencyBackendUnavailable,
+    GlobalConcurrencyLeaseLost,
+)
 from app.middleware.rate_limit import (
     enforce_rate_limit,
     RateLimitExceeded,
@@ -367,8 +372,13 @@ async def chat(
             try:
                 answer, request_cost = await llm_service.chat_async_with_cost(messages)
 
-            except ConcurrencyLimitTimeout:
-                # 并发许可等待超时：回滚本次用户消息
+            except (
+                ConcurrencyLimitTimeout,
+                GlobalConcurrencyWaitTimeout,
+                GlobalConcurrencyBackendUnavailable,
+                GlobalConcurrencyLeaseLost,
+            ):
+                # 全局并发控制失败：回滚本次用户消息
                 try:
                     await session_manager.remove_message(
                         session_id,
@@ -377,13 +387,14 @@ async def chat(
                     )
                 except Exception:
                     logger.exception(
-                        "并发超时后回滚用户消息失败，session_id=%s",
+                        "全局并发控制失败后回滚用户消息失败，session_id=%s",
                         session_id,
                     )
 
                 logger.warning(
-                    "LLM 并发许可等待超时，session_id=%s",
+                    "LLM 全局并发控制失败，session_id=%s",
                     session_id,
+                    exc_info=True,
                 )
 
                 raise HTTPException(
@@ -501,7 +512,10 @@ async def chat(
 
 
 @app.post("/chat/stream")
-async def chat_stream(request: ChatRequest,http_request: Request,):
+async def chat_stream(
+    request: ChatRequest,
+    http_request: Request,
+):
 
     await apply_chat_rate_limit(http_request, "chat_stream")
 
@@ -587,17 +601,29 @@ async def chat_stream(request: ChatRequest,http_request: Request,):
 
                     yield "event: done\ndata: [DONE]\n\n"
 
-                except ConcurrencyLimitTimeout:
+                except (
+                    ConcurrencyLimitTimeout,
+                    GlobalConcurrencyWaitTimeout,
+                    GlobalConcurrencyBackendUnavailable,
+                    GlobalConcurrencyLeaseLost,
+                ):
                     logger.warning(
-                        "流式请求等待 LLM 并发许可超时，session_id=%s",
+                        "流式请求全局并发控制失败，session_id=%s",
                         session_id,
+                        exc_info=True,
                     )
 
-                    await session_manager.remove_message(
-                        session_id,
-                        "user",
-                        request.message,
-                    )
+                    try:
+                        await session_manager.remove_message(
+                            session_id,
+                            "user",
+                            request.message,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "流式全局并发控制失败后回滚用户消息失败，session_id=%s",
+                            session_id,
+                        )
 
                     error_data = json.dumps(
                         {"error": "模型服务当前繁忙，请稍后重试"},

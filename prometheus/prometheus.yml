@@ -1,3 +1,4 @@
+
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
@@ -6,4 +7,17 @@ scrape_configs:
   - job_name: "llm-api"
     metrics_path: /metrics
     static_configs:
-      - targets: ["llm-api:8000"]
+      - targets:
+          - "llm-api-1:8000"
+        labels:
+          replica: "api-1"
+
+      - targets:
+          - "llm-api-2:8000"
+        labels:
+          replica: "api-2"
+
+      - targets:
+          - "llm-api-3:8000"
+        labels:
+          replica: "api-3"

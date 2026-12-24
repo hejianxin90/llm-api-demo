@@ -34,6 +34,12 @@ class Settings(BaseSettings):
 
     llm_max_concurrency: int = 10
     llm_concurrency_wait_timeout: float = 10.0
+    # Redis 全局并发控制
+    llm_global_max_concurrency: int = 10
+    llm_global_lease_ttl: int = 60
+    llm_global_lease_renew_interval: float = 20.0
+    llm_global_poll_interval: float = 0.1
+    llm_global_redis_operation_timeout: float = 2.0
     system_prompt: str = "你是一名资深云计算和 Kubernetes 架构师，" "请使用中文回答。"
 
 
