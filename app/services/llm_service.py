@@ -4,6 +4,7 @@ from openai import OpenAI, AsyncOpenAI
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from app.core.config import settings
+from app.services.concurrency import llm_concurrency_limiter
 from app.core.metrics import (
     LLM_CACHE_TOKENS_TOTAL,
     LLM_ERRORS_TOTAL,
@@ -197,38 +198,39 @@ class LLMService:
         LLM_REQUESTS_TOTAL.labels(method=method).inc()
 
         try:
+            async with llm_concurrency_limiter.acquire():
 
-            async def operation():
-                return await self.async_client.chat.completions.create(
-                    model=settings.deepseek_model,
-                    messages=messages,
-                    stream=False,
-                    extra_body={"thinking": {"type": "disabled"}},
+                async def operation():
+                    return await self.async_client.chat.completions.create(
+                        model=settings.deepseek_model,
+                        messages=messages,
+                        stream=False,
+                        extra_body={"thinking": {"type": "disabled"}},
+                    )
+
+                response = await run_with_retry(
+                    operation,
+                    max_retries=settings.llm_max_retries,
+                    base_delay=settings.llm_retry_base_delay,
+                    max_delay=settings.llm_retry_max_delay,
+                    on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
+                        model=settings.deepseek_model,
+                    ).inc(),
+                    on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
+                        model=settings.deepseek_model,
+                    ).inc(),
+                    on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
+                        model=settings.deepseek_model,
+                    ).inc(),
                 )
 
-            response = await run_with_retry(
-                operation,
-                max_retries=settings.llm_max_retries,
-                base_delay=settings.llm_retry_base_delay,
-                max_delay=settings.llm_retry_max_delay,
-                on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
+                cost = self._record_usage(
+                    getattr(response, "usage", None),
                     model=settings.deepseek_model,
-                ).inc(),
-                on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
-                    model=settings.deepseek_model,
-                ).inc(),
-                on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
-                    model=settings.deepseek_model,
-                ).inc(),
-            )
+                )
 
-            cost = self._record_usage(
-                getattr(response, "usage", None),
-                model=settings.deepseek_model,
-            )
-
-            answer = response.choices[0].message.content or ""
-            return answer, cost
+                answer = response.choices[0].message.content or ""
+                return answer, cost
 
         except Exception:
             LLM_ERRORS_TOTAL.labels(method=method).inc()
@@ -258,58 +260,59 @@ class LLMService:
         LLM_REQUESTS_TOTAL.labels(method=method).inc()
 
         try:
+            async with llm_concurrency_limiter.acquire():
 
-            async def operation():
-                return await self.async_client.chat.completions.create(
-                    model=settings.deepseek_model,
-                    messages=messages,
-                    stream=True,
-                    stream_options={"include_usage": True},
-                    extra_body={"thinking": {"type": "disabled"}},
+                async def operation():
+                    return await self.async_client.chat.completions.create(
+                        model=settings.deepseek_model,
+                        messages=messages,
+                        stream=True,
+                        stream_options={"include_usage": True},
+                        extra_body={"thinking": {"type": "disabled"}},
+                    )
+
+                stream = await run_with_retry(
+                    operation,
+                    max_retries=settings.llm_max_retries,
+                    base_delay=settings.llm_retry_base_delay,
+                    max_delay=settings.llm_retry_max_delay,
+                    on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
+                        model=settings.deepseek_model,
+                    ).inc(),
+                    on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
+                        model=settings.deepseek_model,
+                    ).inc(),
+                    on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
+                        model=settings.deepseek_model,
+                    ).inc(),
                 )
 
-            stream = await run_with_retry(
-                operation,
-                max_retries=settings.llm_max_retries,
-                base_delay=settings.llm_retry_base_delay,
-                max_delay=settings.llm_retry_max_delay,
-                on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
-                    model=settings.deepseek_model,
-                ).inc(),
-                on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
-                    model=settings.deepseek_model,
-                ).inc(),
-                on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
-                    model=settings.deepseek_model,
-                ).inc(),
-            )
+                try:
+                    async for chunk in stream:
+                        usage = getattr(chunk, "usage", None)
 
-            try:
-                async for chunk in stream:
-                    usage = getattr(chunk, "usage", None)
+                        if usage is not None:
+                            request_cost = self._record_usage(
+                                usage,
+                                model=settings.deepseek_model,
+                            )
 
-                    if usage is not None:
-                        request_cost = self._record_usage(
-                            usage,
-                            model=settings.deepseek_model,
-                        )
+                            if on_cost is not None:
+                                on_cost(request_cost)
 
-                        if on_cost is not None:
-                            on_cost(request_cost)
+                        # 最后的 usage chunk 可能没有 choices
+                        choices = getattr(chunk, "choices", None)
 
-                    # 最后的 usage chunk 可能没有 choices
-                    choices = getattr(chunk, "choices", None)
+                        if not choices:
+                            continue
 
-                    if not choices:
-                        continue
+                        content = choices[0].delta.content
 
-                    content = choices[0].delta.content
+                        if content:
+                            yield content
 
-                    if content:
-                        yield content
-
-            finally:
-                await stream.close()
+                finally:
+                    await stream.close()
 
         except Exception:
             LLM_ERRORS_TOTAL.labels(method=method).inc()

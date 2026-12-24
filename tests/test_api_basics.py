@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from app.sessions.manager import LockRenewalError
 from app.core.redis_client import redis_client
 from api import app, chat_stream, RequestIDMiddleware
-
+from starlette.requests import Request
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -700,8 +700,20 @@ async def test_chat_stream_cancelled_error(
         session_id=test_session,
         message="测试客户端取消",
     )
+    http_request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/stream",
+            "headers": [],
+            "query_string": b"",
+            "scheme": "http",
+            "server": ("test", 80),
+            "client": ("127.0.0.1", 12345),
+        }
+    )
 
-    response = await chat_stream(request)
+    response = await chat_stream(request, http_request)
 
     with pytest.raises(asyncio.CancelledError):
         async for chunk in response.body_iterator:

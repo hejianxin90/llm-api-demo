@@ -70,3 +70,16 @@ async def live_server():
             pass
 
         raise RuntimeError("测试 Uvicorn 服务关闭超时")
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def isolate_rate_limit():
+    """每个测试前后清理本机 IP 的限流计数，避免测试互相影响。"""
+
+    key = "rate_limit:chat:127.0.0.1"
+
+    await redis_client.delete(key)
+
+    yield
+
+    await redis_client.delete(key)

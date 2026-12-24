@@ -22,6 +22,13 @@ from app.core.metrics import (
     HTTP_REQUESTS_IN_PROGRESS,
     get_metrics,
 )
+from app.services.concurrency import ConcurrencyLimitTimeout
+from app.middleware.rate_limit import (
+    enforce_rate_limit,
+    RateLimitExceeded,
+    RateLimitBackendUnavailable,
+    RateLimitConfigurationError,
+)
 
 
 @asynccontextmanager
@@ -42,6 +49,46 @@ app = FastAPI(
     version="2.0.0",
     lifespan=lifespan,
 )
+
+
+async def apply_chat_rate_limit(
+    http_request: Request,
+    endpoint: str,
+) -> None:
+    """检查聊天接口的 IP 限流额度。"""
+
+    client_ip = http_request.client.host if http_request.client is not None else None
+
+    try:
+        await enforce_rate_limit(client_ip, endpoint)
+
+    except RateLimitExceeded as exc:
+        logger.warning(
+            "请求触发 IP 限流，endpoint=%s，client_ip=%s，retry_after=%s",
+            endpoint,
+            client_ip,
+            exc.retry_after,
+        )
+
+        raise HTTPException(
+            status_code=429,
+            detail="请求过于频繁，请稍后重试",
+            headers={"Retry-After": str(exc.retry_after)},
+        )
+
+    except (
+        RateLimitBackendUnavailable,
+        RateLimitConfigurationError,
+    ):
+        logger.exception(
+            "聊天接口限流服务不可用，endpoint=%s",
+            endpoint,
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="限流服务暂时不可用，请稍后重试",
+        )
 
 
 class RequestIDMiddleware:
@@ -267,7 +314,11 @@ async def get_session_cost(session_id: str):
 
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
+async def chat(
+    request: ChatRequest,
+    http_request: Request,
+):
+    await apply_chat_rate_limit(http_request, "chat")
     start_time = time.perf_counter()
     session_id = request.session_id
 
@@ -315,6 +366,30 @@ async def chat(request: ChatRequest):
 
             try:
                 answer, request_cost = await llm_service.chat_async_with_cost(messages)
+
+            except ConcurrencyLimitTimeout:
+                # 并发许可等待超时：回滚本次用户消息
+                try:
+                    await session_manager.remove_message(
+                        session_id,
+                        "user",
+                        request.message,
+                    )
+                except Exception:
+                    logger.exception(
+                        "并发超时后回滚用户消息失败，session_id=%s",
+                        session_id,
+                    )
+
+                logger.warning(
+                    "LLM 并发许可等待超时，session_id=%s",
+                    session_id,
+                )
+
+                raise HTTPException(
+                    status_code=503,
+                    detail="模型服务当前繁忙，请稍后重试",
+                )
 
             except Exception:
                 # 仅模型调用失败时，回滚本次 user 消息
@@ -426,7 +501,9 @@ async def chat(request: ChatRequest):
 
 
 @app.post("/chat/stream")
-async def chat_stream(request: ChatRequest):
+async def chat_stream(request: ChatRequest,http_request: Request,):
+
+    await apply_chat_rate_limit(http_request, "chat_stream")
 
     # 获取或创建会话 ID
     session_id = request.session_id
@@ -509,6 +586,25 @@ async def chat_stream(request: ChatRequest):
                     )
 
                     yield "event: done\ndata: [DONE]\n\n"
+
+                except ConcurrencyLimitTimeout:
+                    logger.warning(
+                        "流式请求等待 LLM 并发许可超时，session_id=%s",
+                        session_id,
+                    )
+
+                    await session_manager.remove_message(
+                        session_id,
+                        "user",
+                        request.message,
+                    )
+
+                    error_data = json.dumps(
+                        {"error": "模型服务当前繁忙，请稍后重试"},
+                        ensure_ascii=False,
+                    )
+
+                    yield f"event: error\ndata: {error_data}\n\n"
 
                 except Exception:
                     logger.exception(

@@ -85,3 +85,29 @@ LLM_REQUEST_FAILURES = Counter(
     "Total number of LLM requests that failed after retry handling",
     ["model"],
 )
+
+# Redis 限流拒绝次数
+RATE_LIMIT_REJECTIONS = Counter(
+    "rate_limit_rejections_total",
+    "Total number of requests rejected by rate limiting",
+    ["endpoint"],
+)
+
+# Redis 限流后端异常次数
+RATE_LIMIT_BACKEND_ERRORS = Counter(
+    "rate_limit_backend_errors_total",
+    "Total number of rate limiting backend errors",
+    ["endpoint"],
+)
+
+# 当前占用的 LLM 并发槽位数
+LLM_CONCURRENCY_IN_PROGRESS = Gauge(
+    "llm_concurrency_in_progress",
+    "Number of LLM requests currently holding concurrency slots",
+)
+
+# LLM 并发等待超时次数
+LLM_CONCURRENCY_WAIT_TIMEOUTS = Counter(
+    "llm_concurrency_wait_timeouts_total",
+    "Total number of LLM requests that timed out waiting for concurrency slots",
+)

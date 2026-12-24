@@ -27,6 +27,13 @@ class Settings(BaseSettings):
     llm_retry_base_delay: float = 0.5
     llm_retry_max_delay: float = 2.0
 
+    # Redis 用户级限流
+    rate_limit_enabled: bool = True
+    rate_limit_requests: int = 20
+    rate_limit_window: int = 60
+
+    llm_max_concurrency: int = 10
+    llm_concurrency_wait_timeout: float = 10.0
     system_prompt: str = "你是一名资深云计算和 Kubernetes 架构师，" "请使用中文回答。"
 
 
