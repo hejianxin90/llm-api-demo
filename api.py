@@ -51,7 +51,7 @@ setup_logging()
 app = FastAPI(
     title="LLM API Learning",
     description="支持多轮对话的 DeepSeek AI 服务",
-    version="2.0.0",
+    version="2.1.0",
     lifespan=lifespan,
 )
 
@@ -260,6 +260,13 @@ def health_check():
 
     return {"status": "healthy", "service": "llm-api-learning"}
 
+
+@app.get("/version")
+def get_version():
+    return {
+        "service": "llm-api-learning",
+        "version": app.version,
+    }
 
 @app.delete("/sessions/{session_id}")
 async def clear_session(session_id: str):

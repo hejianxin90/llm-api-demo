@@ -4,6 +4,9 @@ venv/
 .venv/
 __pycache__/
 *.pyc
+.env.*
+!.env.example
+.DS_Store
 
 # Test and coverage artifacts
 .coverage
@@ -12,3 +15,6 @@ coverage.xml
 test_failure.log
 test_result.txt
 .pytest_cache/
+
+# Alertmanager recovery credentials
+alertmanager/secrets/

@@ -1,7 +1,15 @@
-
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - "alertmanager:9093"
+
+rule_files:
+  - /etc/prometheus/alerts.yml
 
 scrape_configs:
   - job_name: "llm-api"
@@ -11,12 +19,10 @@ scrape_configs:
           - "llm-api-1:8000"
         labels:
           replica: "api-1"
-
       - targets:
           - "llm-api-2:8000"
         labels:
           replica: "api-2"
-
       - targets:
           - "llm-api-3:8000"
         labels:

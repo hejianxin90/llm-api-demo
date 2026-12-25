@@ -1,0 +1,131 @@
+import asyncio
+import hmac
+import logging
+import os
+import re
+import secrets
+import subprocess
+import time
+from collections import defaultdict
+from pathlib import Path
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
+
+app = FastAPI(title="LLM API Recovery Service")
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("recovery")
+
+TOKEN = os.environ.get("RECOVERY_WEBHOOK_TOKEN", "")
+SCRIPT = Path(__file__).resolve().parent / "restart_api.sh"
+
+ALLOWED_SERVICES = {"llm-api-1", "llm-api-2", "llm-api-3"}
+COOLDOWN_SECONDS = 600
+MAX_RESTARTS = 3
+
+last_restart = {}
+restart_counts = defaultdict(int)
+locks = {service: asyncio.Lock() for service in ALLOWED_SERVICES}
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.post("/webhook")
+async def webhook(
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    if not TOKEN:
+        raise HTTPException(status_code=503, detail="Webhook token not configured")
+
+    expected = f"Bearer {TOKEN}"
+    if not authorization or not hmac.compare_digest(authorization, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    if int(request.headers.get("content-length", "0") or "0") > 65536:
+        raise HTTPException(status_code=413, detail="Payload too large")
+
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    alerts = payload.get("alerts", [])
+    if not isinstance(alerts, list) or len(alerts) > 10:
+        raise HTTPException(status_code=400, detail="Invalid alerts list")
+
+    results = []
+
+    for alert in alerts:
+        labels = alert.get("labels", {})
+
+        if labels.get("alertname") != "LLMAPIInstanceDown":
+            continue
+
+        if alert.get("status") != "firing":
+            continue
+
+        service = labels.get("replica", "")
+        match = re.fullmatch(r"api-([123])", service)
+
+        if not match:
+            continue
+
+        service = f"llm-api-{match.group(1)}"
+
+        async with locks[service]:
+            now = time.monotonic()
+            previous = last_restart.get(service, 0)
+
+            if now - previous < COOLDOWN_SECONDS:
+                results.append({"service": service, "result": "cooldown"})
+                continue
+
+            if restart_counts[service] >= MAX_RESTARTS:
+                results.append({"service": service, "result": "budget_exhausted"})
+                continue
+
+            last_restart[service] = now
+            restart_counts[service] += 1
+
+            logger.warning(
+                "Restart requested: service=%s count=%s",
+                service,
+                restart_counts[service],
+            )
+
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    str(SCRIPT),
+                    service,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(
+                    process.communicate(),
+                    timeout=60,
+                )
+
+                if process.returncode != 0:
+                    logger.error(
+                        "Restart failed: service=%s stderr=%s",
+                        service,
+                        stderr.decode(errors="replace")[:1000],
+                    )
+                    results.append({"service": service, "result": "restart_failed"})
+                    continue
+
+                results.append({"service": service, "result": "restart_requested"})
+
+            except Exception:
+                logger.exception("Recovery execution failed: service=%s", service)
+                results.append({"service": service, "result": "execution_error"})
+
+    return {"results": results}

@@ -1,0 +1,103 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-api
+  namespace: llm-api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: llm-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: llm-api
+    spec:
+      terminationGracePeriodSeconds: 45
+
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: llm-api
+
+      containers:
+        - name: api
+          image: llm-api-learning:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - gunicorn
+            - -c
+            - gunicorn.conf.py
+            - -k
+            - uvicorn_worker.UvicornWorker
+            - -w
+            - "1"
+            - -b
+            - 0.0.0.0:8000
+            - api:app
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: llm-api-secrets
+          env:
+            - name: REDIS_URL
+              value: redis://redis.llm-api.svc.cluster.local:6379/0
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-api
+  namespace: llm-api
+spec:
+  type: ClusterIP
+  selector:
+    app: llm-api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      protocol: TCP
