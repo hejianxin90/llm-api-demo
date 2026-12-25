@@ -49,6 +49,11 @@ spec:
           env:
             - name: REDIS_URL
               value: redis://redis.llm-api.svc.cluster.local:6379/0
+            - name: DEEPSEEK_MODEL
+              valueFrom:
+                configMapKeyRef:
+                  name: llm-api-config
+                  key: DEEPSEEK_MODEL
           envFrom:
             - secretRef:
                 name: llm-api-secrets

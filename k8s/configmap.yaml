@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-api-config
+  namespace: llm-api
+data:
+  DEEPSEEK_MODEL: "deepseek-flash"
