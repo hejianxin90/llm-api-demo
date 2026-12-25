@@ -2,7 +2,6 @@
 logs/
 venv/
 .venv/
-__pycache__/
 *.pyc
 .env.*
 !.env.example
@@ -18,3 +17,13 @@ test_result.txt
 
 # Alertmanager recovery credentials
 alertmanager/secrets/
+
+# Python cache and backup files
+__pycache__/
+*.py[cod]
+*.bak
+*.backup
+
+# Historical Kubernetes manifests
+k8s/backup/
+k8s/legacy/
