@@ -1,0 +1,49 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-alert-rules
+  namespace: monitoring
+data:
+  api-alerts.yml: |
+    groups:
+      - name: llm-api-alerts
+        rules:
+          - alert: LLMApiPodDown
+            expr: up{job="llm-api"} == 0
+            for: 30s
+            labels:
+              severity: critical
+            annotations:
+              summary: "LLM API Pod is unavailable"
+              description: "Prometheus cannot scrape {{ $labels.pod }}."
+          - alert: LLMApiHighCPU
+            expr: |
+              (
+                sum by (pod) (
+                  rate(container_cpu_usage_seconds_total{
+                    namespace="llm-api",
+                    container="api",
+                    cpu="total"
+                  }[5m])
+                ) / 0.2 * 100
+              ) > 80
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "LLM API Pod CPU usage is high"
+              description: "Pod {{ $labels.pod }} CPU usage is above 80% of its CPU request for 5 minutes."
+          - alert: LLMApiHighMemory
+            expr: |
+              (
+                container_memory_working_set_bytes{
+                  namespace="llm-api",
+                  container="api"
+                } / 1024 / 1024 / 768 * 100
+              ) > 80
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "LLM API Pod memory usage is high"
+              description: "Pod {{ $labels.pod }} memory usage is above 80% of its memory limit for 5 minutes."
