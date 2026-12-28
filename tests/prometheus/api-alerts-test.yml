@@ -1,0 +1,203 @@
+
+rule_files:
+  - ../../k8s/monitoring/rules/api-alerts.yaml
+
+evaluation_interval: 15s
+
+tests:
+  # ============================================================
+  # 1. LLMApiPodDown
+  # 条件：up == 0，持续 30s
+  # ============================================================
+  - name: LLMApiPodDown detects one failed target
+    interval: 15s
+    input_series:
+      - series: 'up{job="llm-api", pod="llm-api-test-1"}'
+        values: '1 0 0 0 0'
+
+      - series: 'up{job="llm-api", pod="llm-api-test-2"}'
+        values: '1 1 1 1 1'
+
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: LLMApiPodDown
+        exp_alerts:
+          - exp_labels:
+              alertname: LLMApiPodDown
+              job: llm-api
+              namespace: llm-api
+              pod: llm-api-test-1
+              severity: critical
+            exp_annotations:
+              summary: "LLM API Pod is unavailable"
+              description: "Prometheus cannot scrape llm-api-test-1."
+
+  # ============================================================
+  # 2. LLMApiTargetMissing
+  # 条件：整个 Job 没有任何目标，持续 1m
+  # ============================================================
+  - name: LLMApiTargetMissing detects missing targets
+    interval: 15s
+    input_series: []
+
+    alert_rule_test:
+      - eval_time: 75s
+        alertname: LLMApiTargetMissing
+        exp_alerts:
+          - exp_labels:
+              alertname: LLMApiTargetMissing
+              job: llm-api
+              namespace: llm-api
+              severity: critical
+            exp_annotations:
+              summary: "All LLM API scrape targets are missing"
+              description: "Prometheus cannot discover any scrape target for the llm-api job."
+
+  # ============================================================
+  # 3. LLMApiHighCPU
+  # 条件：CPU > request 的 80%，持续 5m
+  # request = 0.2 CPU
+  # 高负载：0.18 CPU = 90%
+  # 正常负载：0.10 CPU = 50%
+  # ============================================================
+  - name: LLMApiHighCPU detects high CPU but ignores normal CPU
+    interval: 15s
+    input_series:
+      - series: 'container_cpu_usage_seconds_total{namespace="llm-api", pod="cpu-high", container="api", cpu="total"}'
+        values: '0+2.7x44'
+
+      - series: 'container_cpu_usage_seconds_total{namespace="llm-api", pod="cpu-normal", container="api", cpu="total"}'
+        values: '0+1.5x44'
+
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: LLMApiHighCPU
+        exp_alerts:
+          - exp_labels:
+              alertname: LLMApiHighCPU
+              namespace: llm-api
+              pod: cpu-high
+              severity: warning
+            exp_annotations:
+              summary: "LLM API Pod CPU usage is high"
+              description: "Pod cpu-high CPU usage is above 80% of its CPU request for 5 minutes."
+  # ============================================================
+  # 4. LLMApiHighMemory
+  # 条件：working set > limit 的 80%，持续 5m
+  # limit = 768 MiB
+  # 阈值 = 614.4 MiB
+  #
+  # 高内存：650 MiB
+  # 正常内存：500 MiB
+  # ============================================================
+  - name: LLMApiHighMemory detects high memory but ignores normal memory
+    interval: 15s
+    input_series:
+      - series: 'container_memory_working_set_bytes{namespace="llm-api", pod="memory-high", container="api"}'
+        values: '681574400+0x24'
+
+      - series: 'container_memory_working_set_bytes{namespace="llm-api", pod="memory-normal", container="api"}'
+        values: '524288000+0x24'
+
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: LLMApiHighMemory
+        exp_alerts:
+          - exp_labels:
+              alertname: LLMApiHighMemory
+              container: api
+              namespace: llm-api
+              pod: memory-high
+              severity: warning
+            exp_annotations:
+              summary: "LLM API Pod memory usage is high"
+              description: "Pod memory-high memory usage is above 80% of its memory limit for 5 minutes."
+
+  # ============================================================
+  # 5. LLMApiPodDown recovery
+  # Pod 从 down 恢复到 up，告警应解除
+  # ============================================================
+  - name: LLMApiPodDown resolves when target recovers
+    interval: 15s
+    input_series:
+      - series: 'up{job="llm-api", pod="recovery-test-pod"}'
+        values: '0 0 0 0 1 1 1 1'
+
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: LLMApiPodDown
+        exp_alerts:
+          - exp_labels:
+              alertname: LLMApiPodDown
+              job: llm-api
+              namespace: llm-api
+              pod: recovery-test-pod
+              severity: critical
+            exp_annotations:
+              summary: "LLM API Pod is unavailable"
+              description: "Prometheus cannot scrape recovery-test-pod."
+
+      - eval_time: 75s
+        alertname: LLMApiPodDown
+        exp_alerts: []
+
+  # ============================================================
+  # 6. LLMApiTargetMissing recovery
+  # 整个 Job 重新出现抓取目标，告警应解除
+  # ============================================================
+  - name: LLMApiTargetMissing resolves when targets return
+    interval: 15s
+    input_series:
+      - series: 'up{job="llm-api", pod="recovered-target"}'
+        values: '_ _ _ _ _ 1 1 1 1 1'
+
+    alert_rule_test:
+      - eval_time: 60s
+        alertname: LLMApiTargetMissing
+        exp_alerts:
+          - exp_labels:
+              alertname: LLMApiTargetMissing
+              job: llm-api
+              namespace: llm-api
+              severity: critical
+            exp_annotations:
+              summary: "All LLM API scrape targets are missing"
+              description: "Prometheus cannot discover any scrape target for the llm-api job."
+
+      - eval_time: 90s
+        alertname: LLMApiTargetMissing
+        exp_alerts: []
+
+  # ============================================================
+  # 7. LLMApiHighCPU boundary
+  # CPU 恰好达到 request 的 80%，不应触发
+  # request = 0.2 CPU
+  # 80% = 0.16 CPU
+  # ============================================================
+  - name: LLMApiHighCPU does not fire at exactly 80 percent
+    interval: 15s
+    input_series:
+      - series: 'container_cpu_usage_seconds_total{namespace="llm-api", pod="cpu-boundary", container="api", cpu="total"}'
+        values: '0+2.4x44'
+
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: LLMApiHighCPU
+        exp_alerts: []
+
+  # ============================================================
+  # 8. LLMApiHighMemory boundary
+  # 内存低于 limit 的 80%，不应触发
+  # limit = 768 MiB
+  # 80% = 644245094.4 bytes
+  # ============================================================
+  - name: LLMApiHighMemory does not fire below 80 percent
+    interval: 15s
+    input_series:
+      - series: 'container_memory_working_set_bytes{namespace="llm-api", pod="memory-boundary", container="api"}'
+        values: '644245094+0x44'
+
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: LLMApiHighMemory
+        exp_alerts: []

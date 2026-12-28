@@ -257,6 +257,29 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 
+import os
+
+# 仅在显式启用测试接口时注册。
+if os.getenv("ENABLE_TEST_ENDPOINTS", "false").lower() == "true":
+
+    @app.get(
+        "/__test__/http-500",
+        include_in_schema=False,
+        tags=["internal-test"],
+    )
+    async def test_http_500():
+        """
+        临时监控测试接口：
+        返回 HTTP 500，用于验证 Prometheus HTTP 错误率采集和 Grafana 告警。
+        """
+        return JSONResponse(
+            status_code=500,
+            content={
+                "status": "error",
+                "message": "Intentional HTTP 500 for monitoring test",
+            },
+        )
+
 @app.get("/")
 def home():
     return {"message": "Welcome to my LLM API Service!", "status": "running"}
