@@ -1,4 +1,5 @@
 import time
+import asyncio
 from app.services.retry import run_with_retry, run_with_retry_sync
 from openai import OpenAI, AsyncOpenAI
 from datetime import datetime
@@ -16,6 +17,8 @@ from app.core.metrics import (
     LLM_REQUEST_TIMEOUTS,
     LLM_REQUEST_FAILURES,
 )
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
 
 class LLMService:
@@ -137,7 +140,7 @@ class LLMService:
         return total_cost
 
     def chat(self, messages: list[dict]) -> str:
-        """普通非流式模型调用"""
+        """普通非流式模型调用。"""
 
         start_time = time.perf_counter()
         method = "chat"
@@ -208,21 +211,53 @@ class LLMService:
                         extra_body={"thinking": {"type": "disabled"}},
                     )
 
-                response = await run_with_retry(
-                    operation,
-                    max_retries=settings.llm_max_retries,
-                    base_delay=settings.llm_retry_base_delay,
-                    max_delay=settings.llm_retry_max_delay,
-                    on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
-                        model=settings.deepseek_model,
-                    ).inc(),
-                    on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
-                        model=settings.deepseek_model,
-                    ).inc(),
-                    on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
-                        model=settings.deepseek_model,
-                    ).inc(),
-                )
+                tracer = trace.get_tracer(__name__)
+
+                with tracer.start_as_current_span(
+                    "llm.provider.request"
+                ) as span:
+                    span.set_attribute(
+                        "gen_ai.system",
+                        "deepseek",
+                    )
+                    span.set_attribute(
+                        "gen_ai.request.model",
+                        settings.deepseek_model,
+                    )
+                    span.set_attribute(
+                        "llm.retry.max_retries",
+                        settings.llm_max_retries,
+                    )
+
+                    try:
+                        response = await run_with_retry(
+                            operation,
+                            max_retries=settings.llm_max_retries,
+                            base_delay=settings.llm_retry_base_delay,
+                            max_delay=settings.llm_retry_max_delay,
+                            on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
+                                model=settings.deepseek_model,
+                            ).inc(),
+                            on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
+                                model=settings.deepseek_model,
+                            ).inc(),
+                            on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
+                                model=settings.deepseek_model,
+                            ).inc(),
+                        )
+
+                    except Exception as exc:
+                        span.set_attribute(
+                            "error.type",
+                            type(exc).__name__,
+                        )
+                        span.set_status(
+                            Status(
+                                StatusCode.ERROR,
+                                type(exc).__name__,
+                            )
+                        )
+                        raise
 
                 cost = self._record_usage(
                     getattr(response, "usage", None),
@@ -230,6 +265,7 @@ class LLMService:
                 )
 
                 answer = response.choices[0].message.content or ""
+
                 return answer, cost
 
         except Exception:
@@ -252,7 +288,7 @@ class LLMService:
         messages: list[dict],
         on_cost=None,
     ):
-        """异步流式模型调用"""
+        """异步流式模型调用，记录 OpenTelemetry Span。"""
 
         start_time = time.perf_counter()
         method = "chat_stream"
@@ -260,6 +296,7 @@ class LLMService:
         LLM_REQUESTS_TOTAL.labels(method=method).inc()
 
         try:
+            # 获取 Redis 全局并发许可
             async with global_concurrency_limiter.acquire():
 
                 async def operation():
@@ -271,58 +308,160 @@ class LLMService:
                         extra_body={"thinking": {"type": "disabled"}},
                     )
 
-                stream = await run_with_retry(
-                    operation,
-                    max_retries=settings.llm_max_retries,
-                    base_delay=settings.llm_retry_base_delay,
-                    max_delay=settings.llm_retry_max_delay,
-                    on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
-                        model=settings.deepseek_model,
-                    ).inc(),
-                    on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
-                        model=settings.deepseek_model,
-                    ).inc(),
-                    on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
-                        model=settings.deepseek_model,
-                    ).inc(),
-                )
+                tracer = trace.get_tracer(__name__)
 
-                try:
-                    async for chunk in stream:
-                        usage = getattr(chunk, "usage", None)
+                # 模型提供商请求 Span
+                with tracer.start_as_current_span(
+                    "llm.provider.stream"
+                ) as span:
 
-                        if usage is not None:
-                            request_cost = self._record_usage(
-                                usage,
+                    provider_start_time = time.perf_counter()
+
+                    span.set_attribute(
+                        "gen_ai.system",
+                        "deepseek",
+                    )
+                    span.set_attribute(
+                        "gen_ai.request.model",
+                        settings.deepseek_model,
+                    )
+                    span.set_attribute(
+                        "llm.retry.max_retries",
+                        settings.llm_max_retries,
+                    )
+
+                    stream = None
+                    first_token_time = None
+                    chunk_count = 0
+                    outcome = "error"
+
+                    try:
+                        # 创建流式请求，保留原有重试机制
+                        stream = await run_with_retry(
+                            operation,
+                            max_retries=settings.llm_max_retries,
+                            base_delay=settings.llm_retry_base_delay,
+                            max_delay=settings.llm_retry_max_delay,
+                            on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
                                 model=settings.deepseek_model,
+                            ).inc(),
+                            on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
+                                model=settings.deepseek_model,
+                            ).inc(),
+                            on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
+                                model=settings.deepseek_model,
+                            ).inc(),
+                        )
+
+                        # 逐块读取模型响应
+                        async for chunk in stream:
+
+                            # 处理最后一个 usage chunk
+                            usage = getattr(chunk, "usage", None)
+
+                            if usage is not None:
+                                request_cost = self._record_usage(
+                                    usage,
+                                    model=settings.deepseek_model,
+                                )
+
+                                if on_cost is not None:
+                                    on_cost(request_cost)
+
+                            # 最后的 usage chunk 可能没有 choices
+                            choices = getattr(chunk, "choices", None)
+
+                            if not choices:
+                                continue
+
+                            content = choices[0].delta.content
+
+                            if content:
+                                chunk_count += 1
+
+                                # 记录首个非空内容块到达时间
+                                if first_token_time is None:
+                                    first_token_time = time.perf_counter()
+
+                                yield content
+
+                        outcome = "success"
+
+                    except (asyncio.CancelledError, GeneratorExit) as exc:
+                        # 客户端取消请求或生成器关闭
+                        outcome = "cancelled"
+
+                        span.set_attribute(
+                            "llm.stream.cancelled",
+                            True,
+                        )
+                        span.set_attribute(
+                            "llm.stream.cancellation_type",
+                            type(exc).__name__,
+                        )
+
+                        raise
+
+                    except Exception as exc:
+                        # 普通异常
+                        outcome = "error"
+
+                        span.set_attribute(
+                            "error.type",
+                            type(exc).__name__,
+                        )
+                        span.set_status(
+                            Status(
+                                StatusCode.ERROR,
+                                type(exc).__name__,
+                            )
+                        )
+
+                        raise
+
+                    finally:
+                        # 记录流式请求统计信息
+                        end_time = time.perf_counter()
+
+                        span.set_attribute(
+                            "llm.stream.outcome",
+                            outcome,
+                        )
+                        span.set_attribute(
+                            "llm.stream.chunk_count",
+                            chunk_count,
+                        )
+                        span.set_attribute(
+                            "llm.stream.duration_ms",
+                            round(
+                                (end_time - provider_start_time) * 1000,
+                                2,
+                            ),
+                        )
+
+                        # 记录首个内容块到达时间
+                        if first_token_time is not None:
+                            span.set_attribute(
+                                "llm.stream.ttft_ms",
+                                round(
+                                    (first_token_time - provider_start_time) * 1000,
+                                    2,
+                                ),
                             )
 
-                            if on_cost is not None:
-                                on_cost(request_cost)
-
-                        # 最后的 usage chunk 可能没有 choices
-                        choices = getattr(chunk, "choices", None)
-
-                        if not choices:
-                            continue
-
-                        content = choices[0].delta.content
-
-                        if content:
-                            yield content
-
-                finally:
-                    await stream.close()
+                        # 确保关闭模型流
+                        if stream is not None:
+                            await stream.close()
 
         except Exception:
             LLM_ERRORS_TOTAL.labels(method=method).inc()
             raise
 
         finally:
+            # 保留原有 Prometheus 请求总耗时指标
             LLM_REQUEST_DURATION.labels(method=method).observe(
                 time.perf_counter() - start_time
             )
-
 
 # 创建全局模型服务实例
 llm_service = LLMService()

@@ -3,7 +3,8 @@ import json
 import logging
 import uuid
 import asyncio
-
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 from app.core.logging_config import setup_logging
 from fastapi import FastAPI, HTTPException, Request, Response
 from app.core.request_context import request_id_var
@@ -34,20 +35,35 @@ from app.middleware.rate_limit import (
     RateLimitBackendUnavailable,
     RateLimitConfigurationError,
 )
+from app.core.tracing import (
+    setup_tracing,
+    instrument_fastapi,
+    shutdown_tracing,
+)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 应用启动时检查 Redis
-    await redis_client.ping()
+    try:
+        # 应用启动时检查 Redis
+        await redis_client.ping()
 
-    yield
+        yield
 
-    # 应用关闭时释放 Redis 连接
-    await redis_client.aclose()
+    finally:
+        # 关闭 Tracing，尽可能导出剩余 Span
+        shutdown_tracing()
+
+        # 释放 Redis 连接
+        await redis_client.aclose()
 
 
 setup_logging()
+
+# 初始化 OpenTelemetry Tracing
+setup_tracing()
+tracer = trace.get_tracer(__name__)
+
 app = FastAPI(
     title="LLM API Learning",
     description="支持多轮对话的 DeepSeek AI 服务",
@@ -213,8 +229,10 @@ class PrometheusMiddleware:
                 endpoint=route,
             ).observe(duration)
 
-
 app.add_middleware(PrometheusMiddleware)
+
+# 放在自定义 Middleware 注册之后
+instrument_fastapi(app)
 
 logger = logging.getLogger(__name__)
 logger.info("LLM API 服务初始化完成")
@@ -267,6 +285,7 @@ def get_version():
         "service": "llm-api-learning",
         "version": app.version,
     }
+
 
 @app.delete("/sessions/{session_id}")
 async def clear_session(session_id: str):
@@ -543,155 +562,298 @@ async def chat_stream(
             detail="会话不存在或已过期，请创建新会话",
         )
 
+
     async def generate():
-        logger.info("流式生成器启动，session_id=%s", session_id)
+        # Span 覆盖异步生成器的完整执行生命周期
+        with tracer.start_as_current_span(
+            "chat.stream.generate"
+        ) as span:
 
-        full_answer = ""
-        request_cost = 0.0
+            span.set_attribute("chat.stream.enabled", True)
 
-        def capture_cost(cost: float):
-            nonlocal request_cost
-            request_cost += cost
+            try:
+                logger.info(
+                    "流式生成器启动，session_id=%s",
+                    session_id,
+                )
 
-        try:
-            # 锁的生命周期覆盖整个 SSE 流式处理过程
-            async with session_manager.session_lock(session_id):
-                logger.info("流式生成器已获取会话锁，session_id=%s", session_id)
-                # 获取锁后重新读取，确保拿到最新会话历史
-                messages = await session_manager.get_messages(session_id)
+                full_answer = ""
+                request_cost = 0.0
 
-                # 保存用户消息
-                await session_manager.add_message(session_id, "user", request.message)
-
-                # 重新读取包含当前用户消息的完整历史
-                messages = await session_manager.get_messages(session_id)
+                def capture_cost(cost: float):
+                    nonlocal request_cost
+                    request_cost += cost
 
                 try:
-                    # 开启 DeepSeek 流式输出
-                    async for content in llm_service.chat_stream(
-                        messages,
-                        on_cost=capture_cost,
-                    ):
-                        full_answer += content
+                    # 锁的生命周期覆盖整个 SSE 流式处理过程
+                    async with session_manager.session_lock(session_id):
 
-                        data = json.dumps(
-                            {"content": content},
-                            ensure_ascii=False,
-                        )
-
-                        yield f"data: {data}\n\n"
-
-                    # 保存完整回答
-                    await session_manager.add_message(
-                        session_id, "assistant", full_answer
-                    )
-
-                    await session_manager.trim_messages(session_id)
-
-                    # 累计当前 Session 的模型成本
-                    try:
-                        await session_manager.add_session_cost(
+                        logger.info(
+                            "流式生成器已获取会话锁，session_id=%s",
                             session_id,
-                            request_cost,
-                        )
-                    except Exception:
-                        logger.exception(
-                            "记录流式 Session 成本失败，session_id=%s，request_cost=%s",
-                            session_id,
-                            request_cost,
                         )
 
-                    logger.info(
-                        "流式模型调用成功，session_id=%s",
-                        session_id,
-                    )
+                        # 获取锁后重新读取，确保拿到最新会话历史
+                        messages = await session_manager.get_messages(
+                            session_id
+                        )
 
-                    yield "event: done\ndata: [DONE]\n\n"
-
-                except (
-                    ConcurrencyLimitTimeout,
-                    GlobalConcurrencyWaitTimeout,
-                    GlobalConcurrencyBackendUnavailable,
-                    GlobalConcurrencyLeaseLost,
-                ):
-                    logger.warning(
-                        "流式请求全局并发控制失败，session_id=%s",
-                        session_id,
-                        exc_info=True,
-                    )
-
-                    try:
-                        await session_manager.remove_message(
+                        # 保存用户消息
+                        await session_manager.add_message(
                             session_id,
                             "user",
                             request.message,
                         )
-                    except Exception:
-                        logger.exception(
-                            "流式全局并发控制失败后回滚用户消息失败，session_id=%s",
-                            session_id,
+
+                        # 重新读取包含当前用户消息的完整历史
+                        messages = await session_manager.get_messages(
+                            session_id
                         )
 
+                        try:
+                            # 开启 DeepSeek 流式输出
+                            async for content in llm_service.chat_stream(
+                                messages,
+                                on_cost=capture_cost,
+                            ):
+                                full_answer += content
+
+                                data = json.dumps(
+                                    {"content": content},
+                                    ensure_ascii=False,
+                                )
+
+                                yield f"data: {data}\n\n"
+
+                            # 保存完整回答
+                            await session_manager.add_message(
+                                session_id,
+                                "assistant",
+                                full_answer,
+                            )
+
+                            # 裁剪历史消息
+                            await session_manager.trim_messages(
+                                session_id
+                            )
+
+                            # 累计当前 Session 的模型成本
+                            try:
+                                await session_manager.add_session_cost(
+                                    session_id,
+                                    request_cost,
+                                )
+
+                            except Exception:
+                                logger.exception(
+                                    "记录流式 Session 成本失败，"
+                                    "session_id=%s，request_cost=%s",
+                                    session_id,
+                                    request_cost,
+                                )
+
+                            logger.info(
+                                "流式模型调用成功，session_id=%s",
+                                session_id,
+                            )
+
+                            # 标记业务处理成功
+                            span.set_attribute(
+                                "chat.stream.outcome",
+                                "success",
+                            )
+
+                            # 发送 SSE 完成事件
+                            yield "event: done\ndata: [DONE]\n\n"
+
+                        except (
+                            ConcurrencyLimitTimeout,
+                            GlobalConcurrencyWaitTimeout,
+                            GlobalConcurrencyBackendUnavailable,
+                            GlobalConcurrencyLeaseLost,
+                        ):
+                            logger.warning(
+                                "流式请求全局并发控制失败，session_id=%s",
+                                session_id,
+                                exc_info=True,
+                            )
+
+                            # 标记流式请求失败
+                            span.set_attribute(
+                                "chat.stream.outcome",
+                                "error",
+                            )
+                            span.set_attribute(
+                                "chat.stream.error.type",
+                                "ConcurrencyControlError",
+                            )
+                            span.set_status(
+                                Status(
+                                    StatusCode.ERROR,
+                                    "ConcurrencyControlError",
+                                )
+                            )
+
+                            # 回滚用户消息
+                            try:
+                                await session_manager.remove_message(
+                                    session_id,
+                                    "user",
+                                    request.message,
+                                )
+
+                            except Exception:
+                                logger.exception(
+                                    "流式全局并发控制失败后"
+                                    "回滚用户消息失败，session_id=%s",
+                                    session_id,
+                                )
+
+                            error_data = json.dumps(
+                                {
+                                    "error": "模型服务当前繁忙，请稍后重试"
+                                },
+                                ensure_ascii=False,
+                            )
+
+                            yield (
+                                f"event: error\n"
+                                f"data: {error_data}\n\n"
+                            )
+
+                        except Exception as exc:
+                            logger.exception(
+                                "DeepSeek 流式调用异常，session_id=%s",
+                                session_id,
+                            )
+
+                            # 标记流式请求失败
+                            span.set_attribute(
+                                "chat.stream.outcome",
+                                "error",
+                            )
+                            span.set_attribute(
+                                "chat.stream.error.type",
+                                type(exc).__name__,
+                            )
+                            span.set_status(
+                                Status(
+                                    StatusCode.ERROR,
+                                    type(exc).__name__,
+                                )
+                            )
+
+                            # 回滚用户消息
+                            await session_manager.remove_message(
+                                session_id,
+                                "user",
+                                request.message,
+                            )
+
+                            error_data = json.dumps(
+                                {"error": "DeepSeek API 调用失败"},
+                                ensure_ascii=False,
+                            )
+
+                            yield (
+                                f"event: error\n"
+                                f"data: {error_data}\n\n"
+                            )
+
+                except TimeoutError as exc:
+                    logger.warning(
+                        "获取流式会话锁超时，session_id=%s",
+                        session_id,
+                    )
+
+                    span.set_attribute(
+                        "chat.stream.outcome",
+                        "error",
+                    )
+                    span.set_attribute(
+                        "chat.stream.error.type",
+                        type(exc).__name__,
+                    )
+                    span.set_status(
+                        Status(
+                            StatusCode.ERROR,
+                            type(exc).__name__,
+                        )
+                    )
+
                     error_data = json.dumps(
-                        {"error": "模型服务当前繁忙，请稍后重试"},
+                        {"error": "会话正在处理中，请稍后重试"},
                         ensure_ascii=False,
                     )
 
-                    yield f"event: error\ndata: {error_data}\n\n"
+                    yield (
+                        f"event: error\n"
+                        f"data: {error_data}\n\n"
+                    )
 
-                except Exception:
+                except LockRenewalError as exc:
                     logger.exception(
-                        "DeepSeek 流式调用异常，session_id=%s",
+                        "Redis 会话锁续期失败，"
+                        "流式业务已停止，session_id=%s",
                         session_id,
                     )
 
-                    await session_manager.remove_message(
-                        session_id,
-                        "user",
-                        request.message,
+                    span.set_attribute(
+                        "chat.stream.outcome",
+                        "error",
+                    )
+                    span.set_attribute(
+                        "chat.stream.error.type",
+                        type(exc).__name__,
+                    )
+                    span.set_status(
+                        Status(
+                            StatusCode.ERROR,
+                            type(exc).__name__,
+                        )
                     )
 
                     error_data = json.dumps(
-                        {"error": "DeepSeek API 调用失败"},
+                        {"error": "会话锁续期失败，请重试"},
                         ensure_ascii=False,
                     )
 
-                    yield f"event: error\ndata: {error_data}\n\n"
-        except asyncio.CancelledError:
-            logger.warning(
-                "流式生成器收到取消信号，session_id=%s",
-                session_id,
-            )
-            raise
-        except TimeoutError:
-            logger.warning(
-                "获取流式会话锁超时，session_id=%s",
-                session_id,
-            )
+                    yield (
+                        f"event: error\n"
+                        f"data: {error_data}\n\n"
+                    )
 
-            error_data = json.dumps(
-                {"error": "会话正在处理中，请稍后重试"},
-                ensure_ascii=False,
-            )
+            except asyncio.CancelledError:
+                # 客户端断开连接或请求被取消
+                span.set_attribute(
+                    "chat.stream.cancelled",
+                    True,
+                )
+                raise
 
-            yield f"event: error\ndata: {error_data}\n\n"
+            except Exception as exc:
+                # 捕获没有被内部业务分支处理的异常
+                span.set_attribute(
+                    "chat.stream.outcome",
+                    "error",
+                )
+                span.set_attribute(
+                    "error.type",
+                    type(exc).__name__,
+                )
+                span.set_status(
+                    Status(
+                        StatusCode.ERROR,
+                        type(exc).__name__,
+                    )
+                )
+                raise
 
-        except LockRenewalError:
-            logger.exception(
-                "Redis 会话锁续期失败，流式业务已停止，session_id=%s",
-                session_id,
-            )
-
-            error_data = json.dumps(
-                {"error": "会话锁续期失败，请重试"},
-                ensure_ascii=False,
-            )
-
-            yield f"event: error\ndata: {error_data}\n\n"
-
-        finally:
-
-            logger.info("流式生成器退出，session_id=%s", session_id)
+            finally:
+                logger.info(
+                    "流式生成器退出，session_id=%s",
+                    session_id,
+                )
 
     return StreamingResponse(
         generate(),

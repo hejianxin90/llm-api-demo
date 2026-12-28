@@ -1,23 +1,25 @@
 import os
+
 from prometheus_client import (
     CollectorRegistry,
     Counter,
     Gauge,
     Histogram,
-    generate_latest,
     multiprocess,
+    generate_latest,
+    CONTENT_TYPE_LATEST,
 )
-from prometheus_client import CONTENT_TYPE_LATEST
 
 
 def get_metrics() -> tuple[bytes, str]:
     """生成 Prometheus 格式的监控指标，支持多进程汇总。"""
 
-    multiprocess_dir = os.getenv("PROMETHEUS_MULTIPROC_DIR")
+    multiproc_dir = os.getenv("PROMETHEUS_MULTIPROC_DIR")
 
-    if multiprocess_dir:
+    if multiproc_dir:
         registry = CollectorRegistry()
         multiprocess.MultiProcessCollector(registry)
+
         return generate_latest(registry), CONTENT_TYPE_LATEST
 
     # 本地开发和单进程测试继续使用默认 registry

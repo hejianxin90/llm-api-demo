@@ -6,6 +6,39 @@ import logging
 from app.core.config import settings
 from app.core.redis_client import redis_client
 from contextlib import asynccontextmanager
+from functools import wraps
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
+
+tracer = trace.get_tracer(__name__)
+
+
+def trace_session_operation(span_name: str):
+    """为 SessionManager 异步业务方法增加 Span"""
+
+    def decorator(func):
+        @wraps(func)
+        async def wrapper(*args, **kwargs):
+            with tracer.start_as_current_span(span_name) as span:
+                try:
+                    return await func(*args, **kwargs)
+
+                except Exception as exc:
+                    span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    span.set_status(
+                        Status(
+                            StatusCode.ERROR,
+                            type(exc).__name__,
+                        )
+                    )
+                    raise
+
+        return wrapper
+
+    return decorator
 
 
 class LockRenewalError(Exception):
@@ -51,7 +84,27 @@ class SessionManager:
         )
 
         # 1. 获取 Redis 锁
-        acquired = await lock.acquire()
+        with tracer.start_as_current_span("session.lock.acquire") as span:
+            try:
+                acquired = await lock.acquire()
+
+                span.set_attribute(
+                    "session.lock.acquired",
+                    acquired,
+                )
+
+            except Exception as exc:
+                span.set_attribute(
+                    "error.type",
+                    type(exc).__name__,
+                )
+                span.set_status(
+                    Status(
+                        StatusCode.ERROR,
+                        type(exc).__name__,
+                    )
+                )
+                raise
 
         if not acquired:
             raise TimeoutError("会话正在处理中，请稍后重试")
@@ -157,7 +210,25 @@ class SessionManager:
             )
 
             if is_owned:
-                await lock.release()
+                with tracer.start_as_current_span("session.lock.release") as span:
+                    try:
+                        await lock.release()
+                        span.set_attribute(
+                            "session.lock.released",
+                            True,
+                        )
+                    except Exception as exc:
+                        span.set_attribute(
+                            "error.type",
+                            type(exc).__name__,
+                        )
+                        span.set_status(
+                            Status(
+                                StatusCode.ERROR,
+                                type(exc).__name__,
+                            )
+                        )
+                        raise
 
                 logger.info(
                     "Redis 会话锁已释放，session_id=%s",
@@ -215,6 +286,7 @@ class SessionManager:
                     finally:
                         cleanup_completed = True
 
+    @trace_session_operation("session.create_session")
     async def create_session(self) -> str:
         """创建一个新的会话"""
         session_id = str(uuid.uuid4())
@@ -234,6 +306,7 @@ class SessionManager:
         )
         return session_id
 
+    @trace_session_operation("session.get_messages")
     async def get_messages(self, session_id: str) -> list[dict]:
         """获取会话历史，不存在时自动创建"""
 
@@ -248,6 +321,7 @@ class SessionManager:
 
         return [json.loads(message) for message in data]
 
+    @trace_session_operation("session.add_message")
     async def add_message(
         self,
         session_id: str,
@@ -270,6 +344,7 @@ class SessionManager:
             settings.session_ttl,
         )
 
+    @trace_session_operation("session.add_session_cost")
     async def add_session_cost(
         self,
         session_id: str,
@@ -287,6 +362,7 @@ class SessionManager:
             pipe.expire(key, settings.session_ttl)
             await pipe.execute()
 
+    @trace_session_operation("session.remove_last_message")
     async def remove_last_message(self, session_id: str):
         """删除会话中的最后一条消息"""
 
@@ -297,6 +373,7 @@ class SessionManager:
         if len(messages) > 1:
             await redis_client.rpop(key)
 
+    @trace_session_operation("session.get_session_cost")
     async def get_session_cost(
         self,
         session_id: str,
@@ -312,6 +389,7 @@ class SessionManager:
 
         return float(cost)
 
+    @trace_session_operation("session.remove_message")
     async def remove_message(
         self,
         session_id: str,
@@ -333,6 +411,7 @@ class SessionManager:
             json.dumps(message, ensure_ascii=False),
         )
 
+    @trace_session_operation("session.trim_messages")
     async def trim_messages(
         self,
         session_id: str,
@@ -356,6 +435,7 @@ class SessionManager:
                 )
                 await pipe.execute()
 
+    @trace_session_operation("session.delete_session")
     async def delete_session(self, session_id: str) -> bool:
         """删除一个会话及其成本记录"""
 

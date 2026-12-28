@@ -33,7 +33,7 @@ spec:
               app: llm-api
       containers:
         - name: api
-          image: local-registry:5000/llm-api-learning:v3
+          image: local-registry:5000/llm-api-learning:v4
           imagePullPolicy: IfNotPresent
           args:
             - gunicorn
@@ -54,6 +54,12 @@ spec:
                 configMapKeyRef:
                   name: llm-api-config
                   key: DEEPSEEK_MODEL
+            - name: OTEL_SERVICE_NAME
+              value: llm-api
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.monitoring.svc.cluster.local:4317
+            - name: OTEL_EXPORTER_OTLP_INSECURE
+              value: "true"
           envFrom:
             - secretRef:
                 name: llm-api-secrets

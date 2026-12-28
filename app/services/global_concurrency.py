@@ -2,7 +2,8 @@ import asyncio
 import time
 import uuid
 from contextlib import asynccontextmanager
-
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 from app.core.config import settings
 from app.core.metrics import (
     LLM_GLOBAL_CONCURRENCY_BACKEND_ERRORS,
@@ -220,9 +221,63 @@ class RedisGlobalConcurrencyLimiter:
         if owner_task is None:
             raise RuntimeError("全局并发许可必须在 asyncio Task 中申请")
 
+        tracer = trace.get_tracer(__name__)
+
         try:
-            await self._wait_for_lease(member)
-            acquired = True
+            with tracer.start_as_current_span("llm.concurrency.acquire") as span:
+                span.set_attribute(
+                    "llm.concurrency.max",
+                    self.max_concurrency,
+                )
+                span.set_attribute(
+                    "llm.concurrency.wait_timeout",
+                    self.wait_timeout,
+                )
+                span.set_attribute(
+                    "llm.concurrency.lease_ttl",
+                    self.lease_ttl,
+                )
+
+                start_time = time.perf_counter()
+
+                try:
+                    await self._wait_for_lease(member)
+                    acquired = True
+
+                    wait_duration = (time.perf_counter() - start_time) * 1000
+
+                    span.set_attribute(
+                        "llm.concurrency.acquired",
+                        True,
+                    )
+                    span.set_attribute(
+                        "llm.concurrency.wait_duration_ms",
+                        wait_duration,
+                    )
+
+                except Exception as exc:
+                    wait_duration = (time.perf_counter() - start_time) * 1000
+
+                    span.set_attribute(
+                        "llm.concurrency.acquired",
+                        False,
+                    )
+                    span.set_attribute(
+                        "llm.concurrency.wait_duration_ms",
+                        wait_duration,
+                    )
+                    span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    span.set_status(
+                        Status(
+                            StatusCode.ERROR,
+                            type(exc).__name__,
+                        )
+                    )
+                    raise
+
             LLM_GLOBAL_CONCURRENCY_IN_PROGRESS.inc()
 
             renew_task = asyncio.create_task(
@@ -283,6 +338,7 @@ class RedisGlobalConcurrencyLimiter:
         # 租约释放完成后，再传播调用方的取消。
         if cancelled:
             raise asyncio.CancelledError
+
 
 global_concurrency_limiter = RedisGlobalConcurrencyLimiter(
     max_concurrency=settings.llm_global_max_concurrency,
