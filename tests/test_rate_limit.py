@@ -1,4 +1,8 @@
 
+import pytest
+
+from app.core.config import settings
+
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -8,6 +12,7 @@ from app.middleware.rate_limit import (
     enforce_rate_limit,
     RateLimitExceeded,
     RateLimitBackendUnavailable,
+    RateLimitConfigurationError,
 )
 
 
@@ -102,3 +107,31 @@ async def test_rate_limit_requires_client_ip():
         await enforce_rate_limit(None, "chat")
 
     assert exc_info.value.__class__.__name__ == "RateLimitConfigurationError"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requests", "window"),
+    [
+        (0, 60),
+        (10, 0),
+    ],
+)
+async def test_enforce_rate_limit_rejects_invalid_configuration(
+    monkeypatch,
+    requests,
+    window,
+):
+    """请求数或限流窗口小于 1 时，拒绝执行限流检查。"""
+    monkeypatch.setattr(settings, "rate_limit_enabled", True)
+    monkeypatch.setattr(settings, "rate_limit_requests", requests)
+    monkeypatch.setattr(settings, "rate_limit_window", window)
+
+    with pytest.raises(
+        RateLimitConfigurationError,
+        match="限流配置必须大于 0",
+    ):
+        await enforce_rate_limit(
+            client_ip="127.0.0.1",
+            endpoint="/chat",
+        )

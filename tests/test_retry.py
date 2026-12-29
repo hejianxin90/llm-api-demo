@@ -387,3 +387,39 @@ def test_sync_retry_exhausted_calls_final_failure(monkeypatch):
     assert retries == 2
     assert timeouts == 3
     assert failures == 1
+
+@pytest.mark.asyncio
+async def test_async_retry_unreachable_guard():
+    """max_retries 为负数时循环不执行，触发防御性 RuntimeError。"""
+
+    async def operation():
+        pytest.fail("负数重试次数不应执行 operation")
+
+    with pytest.raises(
+        RuntimeError,
+        match="不可达的重试执行分支",
+    ):
+        await run_with_retry(
+            operation,
+            max_retries=-1,
+            base_delay=0.1,
+            max_delay=1.0,
+        )
+
+
+def test_sync_retry_unreachable_guard():
+    """同步重试次数为负数时，触发防御性 RuntimeError。"""
+
+    def operation():
+        pytest.fail("负数重试次数不应执行 operation")
+
+    with pytest.raises(
+        RuntimeError,
+        match="不可达的同步重试执行分支",
+    ):
+        run_with_retry_sync(
+            operation,
+            max_retries=-1,
+            base_delay=0.1,
+            max_delay=1.0,
+        )

@@ -98,3 +98,23 @@ async def test_permit_released_after_cancellation():
     # 取消后应该能立即重新获取许可
     async with limiter.acquire():
         assert True
+
+
+@pytest.mark.parametrize(
+    ("max_concurrency", "wait_timeout", "message"),
+    [
+        (0, 1, "max_concurrency 必须大于或等于 1"),
+        (1, 0, "wait_timeout 必须大于 0"),
+    ],
+)
+def test_concurrency_limiter_rejects_invalid_configuration(
+    max_concurrency,
+    wait_timeout,
+    message,
+):
+    """并发上限和等待超时必须是有效正数。"""
+    with pytest.raises(ValueError, match=message):
+        LLMConcurrencyLimiter(
+            max_concurrency=max_concurrency,
+            wait_timeout=wait_timeout,
+        )

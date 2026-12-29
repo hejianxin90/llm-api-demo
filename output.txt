@@ -1,0 +1,3435 @@
+
+========== app/services/concurrency.py ==========
+     1	import asyncio
+     2	from contextlib import asynccontextmanager
+     3	from app.core.config import settings
+     4	from app.core.metrics import (
+     5	    LLM_CONCURRENCY_IN_PROGRESS,
+     6	    LLM_CONCURRENCY_WAIT_TIMEOUTS,
+     7	)
+     8	
+     9	
+    10	class ConcurrencyLimitTimeout(Exception):
+    11	    """等待 LLM 并发许可超时。"""
+    12	
+    13	
+    14	class LLMConcurrencyLimiter:
+    15	    """限制当前进程内同时执行的 LLM 请求数量。"""
+    16	
+    17	    def __init__(self, max_concurrency: int, wait_timeout: float):
+    18	        if max_concurrency < 1:
+    19	            raise ValueError("max_concurrency 必须大于或等于 1")
+    20	
+    21	        if wait_timeout <= 0:
+    22	            raise ValueError("wait_timeout 必须大于 0")
+    23	
+    24	        self.max_concurrency = max_concurrency
+    25	        self.wait_timeout = wait_timeout
+    26	        self._semaphore = asyncio.Semaphore(max_concurrency)
+    27	
+    28	    @asynccontextmanager
+    29	    async def acquire(self):
+    30	        acquired = False
+    31	
+    32	        try:
+    33	            try:
+    34	                await asyncio.wait_for(
+    35	                    self._semaphore.acquire(),
+    36	                    timeout=self.wait_timeout,
+    37	                )
+    38	                acquired = True
+    39	
+    40	                LLM_CONCURRENCY_IN_PROGRESS.inc()
+    41	
+    42	            except TimeoutError as exc:
+    43	                LLM_CONCURRENCY_WAIT_TIMEOUTS.inc()
+    44	
+    45	                raise ConcurrencyLimitTimeout("LLM 并发请求已满，请稍后重试") from exc
+    46	
+    47	            yield
+    48	
+    49	        finally:
+    50	            if acquired:
+    51	                LLM_CONCURRENCY_IN_PROGRESS.dec()
+    52	                self._semaphore.release()
+    53	
+    54	
+    55	llm_concurrency_limiter = LLMConcurrencyLimiter(
+    56	    max_concurrency=settings.llm_max_concurrency,
+    57	    wait_timeout=settings.llm_concurrency_wait_timeout,
+    58	)
+
+========== app/services/global_concurrency.py ==========
+     1	import asyncio
+     2	import time
+     3	import uuid
+     4	from contextlib import asynccontextmanager
+     5	from opentelemetry import trace
+     6	from opentelemetry.trace import Status, StatusCode
+     7	from app.core.config import settings
+     8	from app.core.metrics import (
+     9	    LLM_GLOBAL_CONCURRENCY_BACKEND_ERRORS,
+    10	    LLM_GLOBAL_CONCURRENCY_IN_PROGRESS,
+    11	    LLM_GLOBAL_CONCURRENCY_LEASE_LOSSES,
+    12	    LLM_GLOBAL_CONCURRENCY_WAIT_TIMEOUTS,
+    13	)
+    14	from app.core.redis_client import redis_client
+    15	
+    16	
+    17	class GlobalConcurrencyWaitTimeout(Exception):
+    18	    """等待 Redis 全局并发许可超时。"""
+    19	
+    20	
+    21	class GlobalConcurrencyBackendUnavailable(Exception):
+    22	    """Redis 全局并发控制后端不可用。"""
+    23	
+    24	
+    25	class GlobalConcurrencyLeaseLost(Exception):
+    26	    """请求持有的 Redis 全局并发租约丢失。"""
+    27	
+    28	
+    29	# 使用 Redis 服务器时间，避免不同 Worker 的系统时钟偏差。
+    30	ACQUIRE_SCRIPT = """
+    31	local key = KEYS[1]
+    32	local member = ARGV[1]
+    33	local max_concurrency = tonumber(ARGV[2])
+    34	local ttl_ms = tonumber(ARGV[3])
+    35	
+    36	local t = redis.call('TIME')
+    37	local now_ms = t[1] * 1000 + math.floor(t[2] / 1000)
+    38	
+    39	-- 清理已经过期的许可
+    40	redis.call('ZREMRANGEBYSCORE', key, '-inf', now_ms)
+    41	
+    42	-- 检查全局并发额度
+    43	local current = redis.call('ZCARD', key)
+    44	if current >= max_concurrency then
+    45	    return 0
+    46	end
+    47	
+    48	-- 申请新的租约
+    49	redis.call('ZADD', key, now_ms + ttl_ms, member)
+    50	return 1
+    51	"""
+    52	
+    53	
+    54	RENEW_SCRIPT = """
+    55	local key = KEYS[1]
+    56	local member = ARGV[1]
+    57	local ttl_ms = tonumber(ARGV[2])
+    58	
+    59	local t = redis.call('TIME')
+    60	local now_ms = t[1] * 1000 + math.floor(t[2] / 1000)
+    61	
+    62	local score = redis.call('ZSCORE', key, member)
+    63	
+    64	-- 不存在或已经过期，不能重新取得许可
+    65	if not score or tonumber(score) <= now_ms then
+    66	    redis.call('ZREM', key, member)
+    67	    return 0
+    68	end
+    69	
+    70	-- 只更新已经存在且仍然有效的租约
+    71	redis.call('ZADD', key, 'XX', now_ms + ttl_ms, member)
+    72	return 1
+    73	"""
+    74	
+    75	
+    76	RELEASE_SCRIPT = """
+    77	local key = KEYS[1]
+    78	local member = ARGV[1]
+    79	
+    80	return redis.call('ZREM', key, member)
+    81	"""
+    82	
+    83	
+    84	class RedisGlobalConcurrencyLimiter:
+    85	    """基于 Redis ZSET 租约的跨 Worker 全局并发限制器。"""
+    86	
+    87	    def __init__(
+    88	        self,
+    89	        redis_operation_timeout: float,
+    90	        max_concurrency: int,
+    91	        wait_timeout: float,
+    92	        lease_ttl: int,
+    93	        renew_interval: float,
+    94	        poll_interval: float,
+    95	        redis_key: str = "llm:global:concurrency",
+    96	    ):
+    97	        if max_concurrency < 1:
+    98	            raise ValueError("max_concurrency 必须大于或等于 1")
+    99	        if wait_timeout <= 0:
+   100	            raise ValueError("wait_timeout 必须大于 0")
+   101	        if lease_ttl <= 0:
+   102	            raise ValueError("lease_ttl 必须大于 0")
+   103	        if renew_interval <= 0:
+   104	            raise ValueError("renew_interval 必须大于 0")
+   105	        if renew_interval >= lease_ttl:
+   106	            raise ValueError("renew_interval 必须小于 lease_ttl")
+   107	        if poll_interval <= 0:
+   108	            raise ValueError("poll_interval 必须大于 0")
+   109	        if redis_operation_timeout <= 0:
+   110	            raise ValueError("redis_operation_timeout 必须大于 0")
+   111	
+   112	        self.redis_operation_timeout = redis_operation_timeout
+   113	        self.max_concurrency = max_concurrency
+   114	        self.wait_timeout = wait_timeout
+   115	        self.lease_ttl = lease_ttl
+   116	        self.renew_interval = renew_interval
+   117	        self.poll_interval = poll_interval
+   118	        self.redis_key = redis_key
+   119	
+   120	    @property
+   121	    def lease_ttl_ms(self) -> int:
+   122	        return self.lease_ttl * 1000
+   123	
+   124	    async def _eval(self, script: str, *args):
+   125	        """执行 Redis Lua 脚本；后端异常一律 fail closed。"""
+   126	        try:
+   127	            async with asyncio.timeout(self.redis_operation_timeout):
+   128	                return await redis_client.eval(
+   129	                    script,
+   130	                    1,
+   131	                    self.redis_key,
+   132	                    *args,
+   133	                )
+   134	        except asyncio.CancelledError:
+   135	            raise
+   136	        except Exception as exc:
+   137	            LLM_GLOBAL_CONCURRENCY_BACKEND_ERRORS.inc()
+   138	            raise GlobalConcurrencyBackendUnavailable(
+   139	                "Redis 全局并发控制暂时不可用"
+   140	            ) from exc
+   141	
+   142	    async def _try_acquire(self, member: str) -> bool:
+   143	        result = await self._eval(
+   144	            ACQUIRE_SCRIPT,
+   145	            member,
+   146	            self.max_concurrency,
+   147	            self.lease_ttl_ms,
+   148	        )
+   149	        return bool(result)
+   150	
+   151	    async def _renew(self, member: str) -> bool:
+   152	        result = await self._eval(
+   153	            RENEW_SCRIPT,
+   154	            member,
+   155	            self.lease_ttl_ms,
+   156	        )
+   157	        return bool(result)
+   158	
+   159	    async def _release(self, member: str) -> None:
+   160	        await self._eval(RELEASE_SCRIPT, member)
+   161	
+   162	    async def _wait_for_lease(self, member: str) -> None:
+   163	        """在等待期限内轮询申请全局许可。"""
+   164	        deadline = asyncio.get_running_loop().time() + self.wait_timeout
+   165	
+   166	        while True:
+   167	            if await self._try_acquire(member):
+   168	                return
+   169	
+   170	            remaining = deadline - asyncio.get_running_loop().time()
+   171	            if remaining <= 0:
+   172	                LLM_GLOBAL_CONCURRENCY_WAIT_TIMEOUTS.inc()
+   173	                raise GlobalConcurrencyWaitTimeout(
+   174	                    "等待 Redis 全局并发许可超时，请稍后重试"
+   175	                )
+   176	
+   177	            await asyncio.sleep(min(self.poll_interval, remaining))
+   178	
+   179	    async def _renew_loop(
+   180	        self,
+   181	        member: str,
+   182	        owner_task: asyncio.Task,
+   183	        lease_lost: asyncio.Event,
+   184	        backend_failed: asyncio.Event,
+   185	    ) -> None:
+   186	        """定期续租；任何无法确认租约有效的情况都终止业务任务。"""
+   187	        try:
+   188	            while True:
+   189	                await asyncio.sleep(self.renew_interval)
+   190	
+   191	                try:
+   192	                    renewed = await self._renew(member)
+   193	
+   194	                    if not renewed:
+   195	                        lease_lost.set()
+   196	                        LLM_GLOBAL_CONCURRENCY_LEASE_LOSSES.inc()
+   197	                        owner_task.cancel()
+   198	                        return
+   199	
+   200	                except asyncio.CancelledError:
+   201	                    raise
+   202	
+   203	                except Exception:
+   204	                    # 无法确认租约状态，必须 fail closed。
+   205	                    backend_failed.set()
+   206	                    owner_task.cancel()
+   207	                    return
+   208	
+   209	        except asyncio.CancelledError:
+   210	            raise
+   211	
+   212	    @asynccontextmanager
+   213	    async def acquire(self):
+   214	        member = str(uuid.uuid4())
+   215	        acquired = False
+   216	        renew_task = None
+   217	        owner_task = asyncio.current_task()
+   218	        lease_lost = asyncio.Event()
+   219	        backend_failed = asyncio.Event()
+   220	
+   221	        if owner_task is None:
+   222	            raise RuntimeError("全局并发许可必须在 asyncio Task 中申请")
+   223	
+   224	        tracer = trace.get_tracer(__name__)
+   225	
+   226	        try:
+   227	            with tracer.start_as_current_span("llm.concurrency.acquire") as span:
+   228	                span.set_attribute(
+   229	                    "llm.concurrency.max",
+   230	                    self.max_concurrency,
+   231	                )
+   232	                span.set_attribute(
+   233	                    "llm.concurrency.wait_timeout",
+   234	                    self.wait_timeout,
+   235	                )
+   236	                span.set_attribute(
+   237	                    "llm.concurrency.lease_ttl",
+   238	                    self.lease_ttl,
+   239	                )
+   240	
+   241	                start_time = time.perf_counter()
+   242	
+   243	                try:
+   244	                    await self._wait_for_lease(member)
+   245	                    acquired = True
+   246	
+   247	                    wait_duration = (time.perf_counter() - start_time) * 1000
+   248	
+   249	                    span.set_attribute(
+   250	                        "llm.concurrency.acquired",
+   251	                        True,
+   252	                    )
+   253	                    span.set_attribute(
+   254	                        "llm.concurrency.wait_duration_ms",
+   255	                        wait_duration,
+   256	                    )
+   257	
+   258	                except Exception as exc:
+   259	                    wait_duration = (time.perf_counter() - start_time) * 1000
+   260	
+   261	                    span.set_attribute(
+   262	                        "llm.concurrency.acquired",
+   263	                        False,
+   264	                    )
+   265	                    span.set_attribute(
+   266	                        "llm.concurrency.wait_duration_ms",
+   267	                        wait_duration,
+   268	                    )
+   269	                    span.set_attribute(
+   270	                        "error.type",
+   271	                        type(exc).__name__,
+   272	                    )
+   273	                    span.set_status(
+   274	                        Status(
+   275	                            StatusCode.ERROR,
+   276	                            type(exc).__name__,
+   277	                        )
+   278	                    )
+   279	                    raise
+   280	
+   281	            LLM_GLOBAL_CONCURRENCY_IN_PROGRESS.inc()
+   282	
+   283	            renew_task = asyncio.create_task(
+   284	                self._renew_loop(
+   285	                    member,
+   286	                    owner_task,
+   287	                    lease_lost,
+   288	                    backend_failed,
+   289	                )
+   290	            )
+   291	
+   292	            try:
+   293	                yield
+   294	            except asyncio.CancelledError:
+   295	                # 区分租约故障导致的取消与调用方主动取消。
+   296	                if backend_failed.is_set():
+   297	                    raise GlobalConcurrencyBackendUnavailable(
+   298	                        "Redis 续租失败，全局并发许可无法确认"
+   299	                    )
+   300	                if lease_lost.is_set():
+   301	                    raise GlobalConcurrencyLeaseLost("Redis 全局并发租约已经丢失")
+   302	                raise
+   303	
+   304	        finally:
+   305	            if renew_task is not None:
+   306	                renew_task.cancel()
+   307	                try:
+   308	                    await renew_task
+   309	                except asyncio.CancelledError:
+   310	                    pass
+   311	
+   312	            if acquired:
+   313	                LLM_GLOBAL_CONCURRENCY_IN_PROGRESS.dec()
+   314	                await self._release_safely(member)
+   315	
+   316	    async def _release_safely(self, member: str) -> None:
+   317	        """通过独立任务释放租约，抵御调用方的重复取消。"""
+   318	        release_task = asyncio.create_task(self._release(member))
+   319	        cancelled = False
+   320	
+   321	        while not release_task.done():
+   322	            try:
+   323	                await asyncio.shield(release_task)
+   324	            except asyncio.CancelledError:
+   325	                # 记录取消，但继续等待释放任务。
+   326	                cancelled = True
+   327	            except GlobalConcurrencyBackendUnavailable:
+   328	                # Redis 不可用时，依靠租约 TTL 自动回收。
+   329	                break
+   330	
+   331	        # 读取任务结果，确保异常不会成为未处理的后台任务异常。
+   332	        if release_task.done() and not release_task.cancelled():
+   333	            try:
+   334	                release_task.result()
+   335	            except GlobalConcurrencyBackendUnavailable:
+   336	                pass
+   337	
+   338	        # 租约释放完成后，再传播调用方的取消。
+   339	        if cancelled:
+   340	            raise asyncio.CancelledError
+   341	
+   342	
+   343	global_concurrency_limiter = RedisGlobalConcurrencyLimiter(
+   344	    max_concurrency=settings.llm_global_max_concurrency,
+   345	    wait_timeout=settings.llm_concurrency_wait_timeout,
+   346	    lease_ttl=settings.llm_global_lease_ttl,
+   347	    renew_interval=settings.llm_global_lease_renew_interval,
+   348	    poll_interval=settings.llm_global_poll_interval,
+   349	    redis_operation_timeout=settings.llm_global_redis_operation_timeout,
+   350	)
+
+========== app/services/llm_service.py ==========
+     1	import time
+     2	import asyncio
+     3	from app.services.retry import run_with_retry, run_with_retry_sync
+     4	from openai import OpenAI, AsyncOpenAI
+     5	from datetime import datetime
+     6	from zoneinfo import ZoneInfo
+     7	from app.core.config import settings
+     8	from app.services.global_concurrency import global_concurrency_limiter
+     9	from app.core.metrics import (
+    10	    LLM_CACHE_TOKENS_TOTAL,
+    11	    LLM_ERRORS_TOTAL,
+    12	    LLM_REQUEST_DURATION,
+    13	    LLM_REQUESTS_TOTAL,
+    14	    LLM_TOKENS_TOTAL,
+    15	    LLM_COST_TOTAL,
+    16	    LLM_REQUEST_RETRIES,
+    17	    LLM_REQUEST_TIMEOUTS,
+    18	    LLM_REQUEST_FAILURES,
+    19	)
+    20	from opentelemetry import trace
+    21	from opentelemetry.trace import Status, StatusCode
+    22	
+    23	
+    24	class LLMService:
+    25	    def __init__(self):
+    26	        # 普通聊天：同步客户端
+    27	        self.client = OpenAI(
+    28	            api_key=settings.deepseek_api_key,
+    29	            base_url=str(settings.deepseek_base_url),
+    30	            timeout=settings.llm_request_timeout,
+    31	            max_retries=0,
+    32	        )
+    33	
+    34	        # 流式聊天：异步客户端
+    35	        self.async_client = AsyncOpenAI(
+    36	            api_key=settings.deepseek_api_key,
+    37	            base_url=str(settings.deepseek_base_url),
+    38	            timeout=settings.llm_request_timeout,
+    39	            max_retries=0,
+    40	        )
+    41	
+    42	        # 初始化可靠性指标
+    43	        LLM_REQUEST_RETRIES.labels(model=settings.deepseek_model)
+    44	        LLM_REQUEST_TIMEOUTS.labels(model=settings.deepseek_model)
+    45	        LLM_REQUEST_FAILURES.labels(model=settings.deepseek_model)
+    46	
+    47	    @staticmethod
+    48	    def _is_peak_hours() -> bool:
+    49	        """判断当前是否处于 DeepSeek 高峰计费时段（北京时间）。"""
+    50	
+    51	        now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    52	
+    53	        # 周一至周五：09:00–12:00、14:00–18:00
+    54	        if now.weekday() >= 5:
+    55	            return False
+    56	
+    57	        morning_peak = 9 <= now.hour < 12
+    58	        afternoon_peak = 14 <= now.hour < 18
+    59	
+    60	        return morning_peak or afternoon_peak
+    61	
+    62	    @staticmethod
+    63	    def _record_usage(usage, model: str) -> float:
+    64	        """记录模型返回的 Token 用量。"""
+    65	
+    66	        if usage is None:
+    67	            return 0.0
+    68	
+    69	        prompt_tokens = getattr(usage, "prompt_tokens", None)
+    70	        completion_tokens = getattr(usage, "completion_tokens", None)
+    71	
+    72	        cache_hit_tokens = getattr(usage, "prompt_cache_hit_tokens", None)
+    73	        cache_miss_tokens = getattr(usage, "prompt_cache_miss_tokens", None)
+    74	
+    75	        if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+    76	            LLM_TOKENS_TOTAL.labels(direction="input").inc(prompt_tokens)
+    77	
+    78	        if isinstance(completion_tokens, int) and completion_tokens > 0:
+    79	            LLM_TOKENS_TOTAL.labels(direction="output").inc(completion_tokens)
+    80	
+    81	        if isinstance(cache_hit_tokens, int) and cache_hit_tokens > 0:
+    82	            LLM_CACHE_TOKENS_TOTAL.labels(cache_type="hit").inc(cache_hit_tokens)
+    83	
+    84	        if isinstance(cache_miss_tokens, int) and cache_miss_tokens > 0:
+    85	            LLM_CACHE_TOKENS_TOTAL.labels(cache_type="miss").inc(cache_miss_tokens)
+    86	
+    87	        # 根据请求发生时的峰谷时段选择价格
+    88	        is_peak = LLMService._is_peak_hours()
+    89	
+    90	        cache_hit_price = (
+    91	            settings.llm_cache_hit_price_peak
+    92	            if is_peak
+    93	            else settings.llm_cache_hit_price_off_peak
+    94	        )
+    95	
+    96	        cache_miss_price = (
+    97	            settings.llm_cache_miss_price_peak
+    98	            if is_peak
+    99	            else settings.llm_cache_miss_price_off_peak
+   100	        )
+   101	
+   102	        output_price = (
+   103	            settings.llm_output_price_peak
+   104	            if is_peak
+   105	            else settings.llm_output_price_off_peak
+   106	        )
+   107	        total_cost = 0.0
+   108	        # 缓存命中输入成本
+   109	        if isinstance(cache_hit_tokens, int) and cache_hit_tokens > 0:
+   110	            cost = cache_hit_tokens * cache_hit_price / 1_000_000
+   111	            total_cost += cost
+   112	
+   113	            LLM_COST_TOTAL.labels(
+   114	                cost_type="input_cache_hit",
+   115	                currency="CNY",
+   116	                model=model,
+   117	            ).inc(cost)
+   118	
+   119	        # 缓存未命中输入成本
+   120	        if isinstance(cache_miss_tokens, int) and cache_miss_tokens > 0:
+   121	            cost = cache_miss_tokens * cache_miss_price / 1_000_000
+   122	            total_cost += cost
+   123	
+   124	            LLM_COST_TOTAL.labels(
+   125	                cost_type="input_cache_miss",
+   126	                currency="CNY",
+   127	                model=model,
+   128	            ).inc(cost)
+   129	
+   130	        # 输出成本
+   131	        if isinstance(completion_tokens, int) and completion_tokens > 0:
+   132	            cost = completion_tokens * output_price / 1_000_000
+   133	            total_cost += cost
+   134	
+   135	            LLM_COST_TOTAL.labels(
+   136	                cost_type="output",
+   137	                currency="CNY",
+   138	                model=model,
+   139	            ).inc(cost)
+   140	        return total_cost
+   141	
+   142	    def chat(self, messages: list[dict]) -> str:
+   143	        """普通非流式模型调用。"""
+   144	
+   145	        start_time = time.perf_counter()
+   146	        method = "chat"
+   147	
+   148	        LLM_REQUESTS_TOTAL.labels(method=method).inc()
+   149	
+   150	        try:
+   151	
+   152	            def operation():
+   153	                return self.client.chat.completions.create(
+   154	                    model=settings.deepseek_model,
+   155	                    messages=messages,
+   156	                    stream=False,
+   157	                    extra_body={"thinking": {"type": "disabled"}},
+   158	                )
+   159	
+   160	            response = run_with_retry_sync(
+   161	                operation,
+   162	                max_retries=settings.llm_max_retries,
+   163	                base_delay=settings.llm_retry_base_delay,
+   164	                max_delay=settings.llm_retry_max_delay,
+   165	                on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
+   166	                    model=settings.deepseek_model,
+   167	                ).inc(),
+   168	                on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
+   169	                    model=settings.deepseek_model,
+   170	                ).inc(),
+   171	                on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
+   172	                    model=settings.deepseek_model,
+   173	                ).inc(),
+   174	            )
+   175	
+   176	            self._record_usage(
+   177	                getattr(response, "usage", None),
+   178	                model=settings.deepseek_model,
+   179	            )
+   180	
+   181	            return response.choices[0].message.content or ""
+   182	
+   183	        except Exception:
+   184	            LLM_ERRORS_TOTAL.labels(method=method).inc()
+   185	            raise
+   186	
+   187	        finally:
+   188	            LLM_REQUEST_DURATION.labels(method=method).observe(
+   189	                time.perf_counter() - start_time
+   190	            )
+   191	
+   192	    async def chat_async_with_cost(
+   193	        self,
+   194	        messages: list[dict],
+   195	    ) -> tuple[str, float]:
+   196	        """异步非流式模型调用，同时返回本次请求成本。"""
+   197	
+   198	        start_time = time.perf_counter()
+   199	        method = "chat_async"
+   200	
+   201	        LLM_REQUESTS_TOTAL.labels(method=method).inc()
+   202	
+   203	        try:
+   204	            async with global_concurrency_limiter.acquire():
+   205	
+   206	                async def operation():
+   207	                    return await self.async_client.chat.completions.create(
+   208	                        model=settings.deepseek_model,
+   209	                        messages=messages,
+   210	                        stream=False,
+   211	                        extra_body={"thinking": {"type": "disabled"}},
+   212	                    )
+   213	
+   214	                tracer = trace.get_tracer(__name__)
+   215	
+   216	                with tracer.start_as_current_span(
+   217	                    "llm.provider.request"
+   218	                ) as span:
+   219	                    span.set_attribute(
+   220	                        "gen_ai.system",
+   221	                        "deepseek",
+   222	                    )
+   223	                    span.set_attribute(
+   224	                        "gen_ai.request.model",
+   225	                        settings.deepseek_model,
+   226	                    )
+   227	                    span.set_attribute(
+   228	                        "llm.retry.max_retries",
+   229	                        settings.llm_max_retries,
+   230	                    )
+   231	
+   232	                    try:
+   233	                        response = await run_with_retry(
+   234	                            operation,
+   235	                            max_retries=settings.llm_max_retries,
+   236	                            base_delay=settings.llm_retry_base_delay,
+   237	                            max_delay=settings.llm_retry_max_delay,
+   238	                            on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
+   239	                                model=settings.deepseek_model,
+   240	                            ).inc(),
+   241	                            on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
+   242	                                model=settings.deepseek_model,
+   243	                            ).inc(),
+   244	                            on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
+   245	                                model=settings.deepseek_model,
+   246	                            ).inc(),
+   247	                        )
+   248	
+   249	                    except Exception as exc:
+   250	                        span.set_attribute(
+   251	                            "error.type",
+   252	                            type(exc).__name__,
+   253	                        )
+   254	                        span.set_status(
+   255	                            Status(
+   256	                                StatusCode.ERROR,
+   257	                                type(exc).__name__,
+   258	                            )
+   259	                        )
+   260	                        raise
+   261	
+   262	                cost = self._record_usage(
+   263	                    getattr(response, "usage", None),
+   264	                    model=settings.deepseek_model,
+   265	                )
+   266	
+   267	                answer = response.choices[0].message.content or ""
+   268	
+   269	                return answer, cost
+   270	
+   271	        except Exception:
+   272	            LLM_ERRORS_TOTAL.labels(method=method).inc()
+   273	            raise
+   274	
+   275	        finally:
+   276	            LLM_REQUEST_DURATION.labels(method=method).observe(
+   277	                time.perf_counter() - start_time
+   278	            )
+   279	
+   280	    async def chat_async(self, messages: list[dict]) -> str:
+   281	        """异步非流式模型调用，保持原有字符串返回格式。"""
+   282	
+   283	        answer, _ = await self.chat_async_with_cost(messages)
+   284	        return answer
+   285	
+   286	    async def chat_stream(
+   287	        self,
+   288	        messages: list[dict],
+   289	        on_cost=None,
+   290	    ):
+   291	        """异步流式模型调用，记录 OpenTelemetry Span。"""
+   292	
+   293	        start_time = time.perf_counter()
+   294	        method = "chat_stream"
+   295	
+   296	        LLM_REQUESTS_TOTAL.labels(method=method).inc()
+   297	
+   298	        try:
+   299	            # 获取 Redis 全局并发许可
+   300	            async with global_concurrency_limiter.acquire():
+   301	
+   302	                async def operation():
+   303	                    return await self.async_client.chat.completions.create(
+   304	                        model=settings.deepseek_model,
+   305	                        messages=messages,
+   306	                        stream=True,
+   307	                        stream_options={"include_usage": True},
+   308	                        extra_body={"thinking": {"type": "disabled"}},
+   309	                    )
+   310	
+   311	                tracer = trace.get_tracer(__name__)
+   312	
+   313	                # 模型提供商请求 Span
+   314	                with tracer.start_as_current_span(
+   315	                    "llm.provider.stream"
+   316	                ) as span:
+   317	
+   318	                    provider_start_time = time.perf_counter()
+   319	
+   320	                    span.set_attribute(
+   321	                        "gen_ai.system",
+   322	                        "deepseek",
+   323	                    )
+   324	                    span.set_attribute(
+   325	                        "gen_ai.request.model",
+   326	                        settings.deepseek_model,
+   327	                    )
+   328	                    span.set_attribute(
+   329	                        "llm.retry.max_retries",
+   330	                        settings.llm_max_retries,
+   331	                    )
+   332	
+   333	                    stream = None
+   334	                    first_token_time = None
+   335	                    chunk_count = 0
+   336	                    outcome = "error"
+   337	
+   338	                    try:
+   339	                        # 创建流式请求，保留原有重试机制
+   340	                        stream = await run_with_retry(
+   341	                            operation,
+   342	                            max_retries=settings.llm_max_retries,
+   343	                            base_delay=settings.llm_retry_base_delay,
+   344	                            max_delay=settings.llm_retry_max_delay,
+   345	                            on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(
+   346	                                model=settings.deepseek_model,
+   347	                            ).inc(),
+   348	                            on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(
+   349	                                model=settings.deepseek_model,
+   350	                            ).inc(),
+   351	                            on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(
+   352	                                model=settings.deepseek_model,
+   353	                            ).inc(),
+   354	                        )
+   355	
+   356	                        # 逐块读取模型响应
+   357	                        async for chunk in stream:
+   358	
+   359	                            # 处理最后一个 usage chunk
+   360	                            usage = getattr(chunk, "usage", None)
+   361	
+   362	                            if usage is not None:
+   363	                                request_cost = self._record_usage(
+   364	                                    usage,
+   365	                                    model=settings.deepseek_model,
+   366	                                )
+   367	
+   368	                                if on_cost is not None:
+   369	                                    on_cost(request_cost)
+   370	
+   371	                            # 最后的 usage chunk 可能没有 choices
+   372	                            choices = getattr(chunk, "choices", None)
+   373	
+   374	                            if not choices:
+   375	                                continue
+   376	
+   377	                            content = choices[0].delta.content
+   378	
+   379	                            if content:
+   380	                                chunk_count += 1
+   381	
+   382	                                # 记录首个非空内容块到达时间
+   383	                                if first_token_time is None:
+   384	                                    first_token_time = time.perf_counter()
+   385	
+   386	                                yield content
+   387	
+   388	                        outcome = "success"
+   389	
+   390	                    except (asyncio.CancelledError, GeneratorExit) as exc:
+   391	                        # 客户端取消请求或生成器关闭
+   392	                        outcome = "cancelled"
+   393	
+   394	                        span.set_attribute(
+   395	                            "llm.stream.cancelled",
+   396	                            True,
+   397	                        )
+   398	                        span.set_attribute(
+   399	                            "llm.stream.cancellation_type",
+   400	                            type(exc).__name__,
+   401	                        )
+   402	
+   403	                        raise
+   404	
+   405	                    except Exception as exc:
+   406	                        # 普通异常
+   407	                        outcome = "error"
+   408	
+   409	                        span.set_attribute(
+   410	                            "error.type",
+   411	                            type(exc).__name__,
+   412	                        )
+   413	                        span.set_status(
+   414	                            Status(
+   415	                                StatusCode.ERROR,
+   416	                                type(exc).__name__,
+   417	                            )
+   418	                        )
+   419	
+   420	                        raise
+   421	
+   422	                    finally:
+   423	                        # 记录流式请求统计信息
+   424	                        end_time = time.perf_counter()
+   425	
+   426	                        span.set_attribute(
+   427	                            "llm.stream.outcome",
+   428	                            outcome,
+   429	                        )
+   430	                        span.set_attribute(
+   431	                            "llm.stream.chunk_count",
+   432	                            chunk_count,
+   433	                        )
+   434	                        span.set_attribute(
+   435	                            "llm.stream.duration_ms",
+   436	                            round(
+   437	                                (end_time - provider_start_time) * 1000,
+   438	                                2,
+   439	                            ),
+   440	                        )
+   441	
+   442	                        # 记录首个内容块到达时间
+   443	                        if first_token_time is not None:
+   444	                            span.set_attribute(
+   445	                                "llm.stream.ttft_ms",
+   446	                                round(
+   447	                                    (first_token_time - provider_start_time) * 1000,
+   448	                                    2,
+   449	                                ),
+   450	                            )
+   451	
+   452	                        # 确保关闭模型流
+   453	                        if stream is not None:
+   454	                            await stream.close()
+   455	
+   456	        except Exception:
+   457	            LLM_ERRORS_TOTAL.labels(method=method).inc()
+   458	            raise
+   459	
+   460	        finally:
+   461	            # 保留原有 Prometheus 请求总耗时指标
+   462	            LLM_REQUEST_DURATION.labels(method=method).observe(
+   463	                time.perf_counter() - start_time
+   464	            )
+   465	
+   466	# 创建全局模型服务实例
+   467	llm_service = LLMService()
+
+========== app/services/retry.py ==========
+     1	import asyncio
+     2	import logging
+     3	from collections.abc import Awaitable, Callable
+     4	from typing import TypeVar
+     5	import time
+     6	import httpx
+     7	from openai import (
+     8	    APIConnectionError,
+     9	    APITimeoutError,
+    10	    RateLimitError,
+    11	    InternalServerError,
+    12	)
+    13	
+    14	
+    15	
+    16	logger = logging.getLogger(__name__)
+    17	
+    18	T = TypeVar("T")
+    19	
+    20	
+    21	RETRYABLE_EXCEPTIONS = (
+    22	    APITimeoutError,
+    23	    APIConnectionError,
+    24	    RateLimitError,
+    25	    InternalServerError,
+    26	    httpx.TimeoutException,
+    27	    httpx.NetworkError,
+    28	)
+    29	
+    30	
+    31	async def run_with_retry(
+    32	    operation: Callable[[], Awaitable[T]],
+    33	    *,
+    34	    max_retries: int,
+    35	    base_delay: float,
+    36	    max_delay: float,
+    37	    on_retry: Callable[[Exception], None] | None = None,
+    38	    on_timeout: Callable[[], None] | None = None,
+    39	    on_final_failure: Callable[[], None] | None = None,
+    40	) -> T:
+    41	    """执行异步操作，遇到指定的临时错误时有限重试。"""
+    42	
+    43	    for attempt in range(max_retries + 1):
+    44	        try:
+    45	            return await operation()
+    46	
+    47	        except asyncio.CancelledError:
+    48	            # 客户端断开或任务取消时，必须立即向上层传播。
+    49	            raise
+    50	
+    51	        except RETRYABLE_EXCEPTIONS as exc:
+    52	            if isinstance(
+    53	                exc,
+    54	                (APITimeoutError, httpx.TimeoutException),
+    55	            ):
+    56	                if on_timeout:
+    57	                    on_timeout()
+    58	
+    59	            if attempt >= max_retries:
+    60	                if on_final_failure:
+    61	                    on_final_failure()
+    62	                raise
+    63	
+    64	            if on_retry:
+    65	                on_retry(exc)
+    66	
+    67	            delay = min(
+    68	                base_delay * (2**attempt),
+    69	                max_delay,
+    70	            )
+    71	
+    72	            logger.warning(
+    73	                "LLM 请求遇到临时错误，将进行重试；"
+    74	                "attempt=%s，max_retries=%s，delay=%s，error_type=%s",
+    75	                attempt + 1,
+    76	                max_retries,
+    77	                delay,
+    78	                type(exc).__name__,
+    79	            )
+    80	
+    81	            await asyncio.sleep(delay)
+    82	
+    83	    raise RuntimeError("不可达的重试执行分支")
+    84	
+    85	import time
+    86	from collections.abc import Callable
+    87	from typing import TypeVar
+    88	
+    89	T = TypeVar("T")
+    90	
+    91	
+    92	def run_with_retry_sync(
+    93	    operation: Callable[[], T],
+    94	    *,
+    95	    max_retries: int,
+    96	    base_delay: float,
+    97	    max_delay: float,
+    98	    on_retry: Callable[[Exception], None] | None = None,
+    99	    on_timeout: Callable[[], None] | None = None,
+   100	    on_final_failure: Callable[[], None] | None = None,
+   101	) -> T:
+   102	    for attempt in range(max_retries + 1):
+   103	        try:
+   104	            return operation()
+   105	        except RETRYABLE_EXCEPTIONS as exc:
+   106	            if isinstance(exc, (APITimeoutError, httpx.TimeoutException)):
+   107	                if on_timeout:
+   108	                    on_timeout()
+   109	
+   110	            if attempt >= max_retries:
+   111	                if on_final_failure:
+   112	                    on_final_failure()
+   113	                raise
+   114	
+   115	            if on_retry:
+   116	                on_retry(exc)
+   117	
+   118	            delay = min(base_delay * (2 ** attempt), max_delay)
+   119	            logger.warning(
+   120	                "同步 LLM 请求遇到临时错误，将进行重试；"
+   121	                "attempt=%s，max_retries=%s，delay=%s，error_type=%s",
+   122	                attempt + 1,
+   123	                max_retries,
+   124	                delay,
+   125	                type(exc).__name__,
+   126	            )
+   127	            time.sleep(delay)
+   128	
+   129	    raise RuntimeError("不可达的同步重试执行分支")
+========== app/sessions/manager.py ==========
+     1	import json
+     2	import uuid
+     3	import asyncio
+     4	import anyio
+     5	import logging
+     6	from app.core.config import settings
+     7	from app.core.redis_client import redis_client
+     8	from contextlib import asynccontextmanager
+     9	from functools import wraps
+    10	from opentelemetry import trace
+    11	from opentelemetry.trace import Status, StatusCode
+    12	
+    13	tracer = trace.get_tracer(__name__)
+    14	
+    15	
+    16	def trace_session_operation(span_name: str):
+    17	    """为 SessionManager 异步业务方法增加 Span"""
+    18	
+    19	    def decorator(func):
+    20	        @wraps(func)
+    21	        async def wrapper(*args, **kwargs):
+    22	            with tracer.start_as_current_span(span_name) as span:
+    23	                try:
+    24	                    return await func(*args, **kwargs)
+    25	
+    26	                except Exception as exc:
+    27	                    span.set_attribute(
+    28	                        "error.type",
+    29	                        type(exc).__name__,
+    30	                    )
+    31	                    span.set_status(
+    32	                        Status(
+    33	                            StatusCode.ERROR,
+    34	                            type(exc).__name__,
+    35	                        )
+    36	                    )
+    37	                    raise
+    38	
+    39	        return wrapper
+    40	
+    41	    return decorator
+    42	
+    43	
+    44	class LockRenewalError(Exception):
+    45	    """Redis 会话锁续期失败，业务任务必须停止"""
+    46	
+    47	    pass
+    48	
+    49	
+    50	class SessionManager:
+    51	    def __init__(self):
+    52	        pass
+    53	
+    54	    async def _renew_lock(self, lock):
+    55	        """定期续期 Redis 会话锁"""
+    56	
+    57	        logger = logging.getLogger(__name__)
+    58	
+    59	        while True:
+    60	            await asyncio.sleep(20)
+    61	
+    62	            try:
+    63	                await lock.extend(60, replace_ttl=True)
+    64	
+    65	                logger.debug("Redis 会话锁续期成功")
+    66	
+    67	            except asyncio.CancelledError:
+    68	                raise
+    69	
+    70	            except Exception:
+    71	                logger.exception("Redis 会话锁续期失败")
+    72	                raise
+    73	
+    74	    @asynccontextmanager
+    75	    async def session_lock(self, session_id: str):
+    76	        """获取 Redis 会话锁，并在持有期间自动续期"""
+    77	
+    78	        logger = logging.getLogger(__name__)
+    79	
+    80	        lock = redis_client.lock(
+    81	            f"session_lock:{session_id}",
+    82	            timeout=60,
+    83	            blocking_timeout=10,
+    84	        )
+    85	
+    86	        # 1. 获取 Redis 锁
+    87	        with tracer.start_as_current_span("session.lock.acquire") as span:
+    88	            try:
+    89	                acquired = await lock.acquire()
+    90	
+    91	                span.set_attribute(
+    92	                    "session.lock.acquired",
+    93	                    acquired,
+    94	                )
+    95	
+    96	            except Exception as exc:
+    97	                span.set_attribute(
+    98	                    "error.type",
+    99	                    type(exc).__name__,
+   100	                )
+   101	                span.set_status(
+   102	                    Status(
+   103	                        StatusCode.ERROR,
+   104	                        type(exc).__name__,
+   105	                    )
+   106	                )
+   107	                raise
+   108	
+   109	        if not acquired:
+   110	            raise TimeoutError("会话正在处理中，请稍后重试")
+   111	
+   112	        logger.info(
+   113	            "Redis 会话锁获取成功，session_id=%s",
+   114	            session_id,
+   115	        )
+   116	
+   117	        business_task = asyncio.current_task()
+   118	
+   119	        # 用唯一标记区分内部取消和外部取消
+   120	        cancel_token = object()
+   121	
+   122	        # 记录续期失败原因
+   123	        renewal_error = None
+   124	
+   125	        # 标记是否已经进入清理阶段
+   126	        cleanup_started = False
+   127	
+   128	        # 防止重复执行清理
+   129	        cleanup_completed = False
+   130	
+   131	        # 2. 创建后台续期任务
+   132	        renew_task = asyncio.create_task(
+   133	            self._renew_lock(lock),
+   134	            name=f"redis-lock-renew-{session_id}",
+   135	        )
+   136	
+   137	        # 3. 监听续期任务
+   138	        def on_renew_done(task):
+   139	            """续期任务异常退出时，停止业务任务"""
+   140	
+   141	            nonlocal renewal_error
+   142	
+   143	            if task.cancelled():
+   144	                return
+   145	
+   146	            exc = task.exception()
+   147	
+   148	            if exc is None:
+   149	                return
+   150	
+   151	            # 清理已经开始，不再取消业务任务
+   152	            if cleanup_started:
+   153	                return
+   154	
+   155	            renewal_error = exc
+   156	
+   157	            logger.error(
+   158	                "Redis 锁续期失败，准备停止业务任务，session_id=%s",
+   159	                session_id,
+   160	                exc_info=(type(exc), exc, exc.__traceback__),
+   161	            )
+   162	
+   163	            if business_task is not None and not business_task.done():
+   164	                business_task.cancel(cancel_token)
+   165	
+   166	        renew_task.add_done_callback(on_renew_done)
+   167	
+   168	        # 4. 定义统一清理函数
+   169	        async def cleanup():
+   170	            """取消续期任务并释放 Redis 锁"""
+   171	
+   172	            logger.info(
+   173	                "Redis 锁清理任务开始，session_id=%s",
+   174	                session_id,
+   175	            )
+   176	
+   177	            # 停止后台续期任务
+   178	            renew_task.cancel()
+   179	
+   180	            try:
+   181	                await renew_task
+   182	
+   183	            except asyncio.CancelledError:
+   184	                logger.info(
+   185	                    "Redis 锁续期任务已取消，session_id=%s",
+   186	                    session_id,
+   187	                )
+   188	
+   189	            except Exception as exc:
+   190	                # 已经记录过的续期异常，不重复打印 traceback
+   191	                if exc is renewal_error:
+   192	                    logger.warning(
+   193	                        "Redis 锁续期异常已处理，继续执行锁清理，session_id=%s",
+   194	                        session_id,
+   195	                    )
+   196	                else:
+   197	                    # 其他未知异常保留完整 traceback
+   198	                    logger.exception(
+   199	                        "Redis 锁续期任务发生未预期异常，继续执行锁清理，session_id=%s",
+   200	                        session_id,
+   201	                    )
+   202	
+   203	            # 检查锁所有权
+   204	            is_owned = await lock.owned()
+   205	
+   206	            logger.info(
+   207	                "Redis 锁所有权检查结果：%s，session_id=%s",
+   208	                is_owned,
+   209	                session_id,
+   210	            )
+   211	
+   212	            if is_owned:
+   213	                with tracer.start_as_current_span("session.lock.release") as span:
+   214	                    try:
+   215	                        await lock.release()
+   216	                        span.set_attribute(
+   217	                            "session.lock.released",
+   218	                            True,
+   219	                        )
+   220	                    except Exception as exc:
+   221	                        span.set_attribute(
+   222	                            "error.type",
+   223	                            type(exc).__name__,
+   224	                        )
+   225	                        span.set_status(
+   226	                            Status(
+   227	                                StatusCode.ERROR,
+   228	                                type(exc).__name__,
+   229	                            )
+   230	                        )
+   231	                        raise
+   232	
+   233	                logger.info(
+   234	                    "Redis 会话锁已释放，session_id=%s",
+   235	                    session_id,
+   236	                )
+   237	            else:
+   238	                logger.warning(
+   239	                    "Redis 锁不属于当前任务，跳过释放，session_id=%s",
+   240	                    session_id,
+   241	                )
+   242	
+   243	        # 5. 执行业务逻辑
+   244	        try:
+   245	            yield
+   246	
+   247	        except asyncio.CancelledError as exc:
+   248	
+   249	            # 只有续期失败触发的内部取消，才转换为业务异常
+   250	            if exc.args and exc.args[0] is cancel_token and renewal_error is not None:
+   251	                logger.error(
+   252	                    "Redis 锁续期失败，业务任务已停止，session_id=%s",
+   253	                    session_id,
+   254	                )
+   255	
+   256	                raise LockRenewalError(
+   257	                    "Redis 会话锁续期失败，业务任务已停止"
+   258	                ) from renewal_error
+   259	
+   260	            # 客户端断开等外部取消，继续向上传播
+   261	            raise
+   262	
+   263	        finally:
+   264	            # 6. 进入清理阶段
+   265	            cleanup_started = True
+   266	
+   267	            # 使用取消屏蔽，保证清理过程尽可能完成
+   268	            with anyio.CancelScope(shield=True):
+   269	
+   270	                if not cleanup_completed:
+   271	                    try:
+   272	                        await cleanup()
+   273	
+   274	                    except asyncio.CancelledError:
+   275	                        logger.exception(
+   276	                            "Redis 锁清理被取消，session_id=%s",
+   277	                            session_id,
+   278	                        )
+   279	
+   280	                    except Exception:
+   281	                        logger.exception(
+   282	                            "Redis 锁清理失败，session_id=%s",
+   283	                            session_id,
+   284	                        )
+   285	
+   286	                    finally:
+   287	                        cleanup_completed = True
+   288	
+   289	    @trace_session_operation("session.create_session")
+   290	    async def create_session(self) -> str:
+   291	        """创建一个新的会话"""
+   292	        session_id = str(uuid.uuid4())
+   293	
+   294	        message = {
+   295	            "role": "system",
+   296	            "content": settings.system_prompt,
+   297	        }
+   298	
+   299	        await redis_client.rpush(
+   300	            f"session:{session_id}",
+   301	            json.dumps(message, ensure_ascii=False),
+   302	        )
+   303	        await redis_client.expire(
+   304	            f"session:{session_id}",
+   305	            settings.session_ttl,
+   306	        )
+   307	        return session_id
+   308	
+   309	    @trace_session_operation("session.get_messages")
+   310	    async def get_messages(self, session_id: str) -> list[dict]:
+   311	        """获取会话历史，不存在时自动创建"""
+   312	
+   313	        data = await redis_client.lrange(
+   314	            f"session:{session_id}",
+   315	            0,
+   316	            -1,
+   317	        )
+   318	
+   319	        if not data:
+   320	            raise ValueError(f"会话不存在或已过期：{session_id}")
+   321	
+   322	        return [json.loads(message) for message in data]
+   323	
+   324	    @trace_session_operation("session.add_message")
+   325	    async def add_message(
+   326	        self,
+   327	        session_id: str,
+   328	        role: str,
+   329	        content: str,
+   330	    ):
+   331	        """添加一条消息"""
+   332	
+   333	        message = {
+   334	            "role": role,
+   335	            "content": content,
+   336	        }
+   337	
+   338	        await redis_client.rpush(
+   339	            f"session:{session_id}",
+   340	            json.dumps(message, ensure_ascii=False),
+   341	        )
+   342	        await redis_client.expire(
+   343	            f"session:{session_id}",
+   344	            settings.session_ttl,
+   345	        )
+   346	
+   347	    @trace_session_operation("session.add_session_cost")
+   348	    async def add_session_cost(
+   349	        self,
+   350	        session_id: str,
+   351	        cost: float,
+   352	    ) -> None:
+   353	        """累计 Session 的 LLM 成本，并刷新 TTL。"""
+   354	
+   355	        if cost <= 0:
+   356	            return
+   357	
+   358	        key = f"session_cost:{session_id}"
+   359	
+   360	        async with redis_client.pipeline(transaction=True) as pipe:
+   361	            pipe.incrbyfloat(key, cost)
+   362	            pipe.expire(key, settings.session_ttl)
+   363	            await pipe.execute()
+   364	
+   365	    @trace_session_operation("session.remove_last_message")
+   366	    async def remove_last_message(self, session_id: str):
+   367	        """删除会话中的最后一条消息"""
+   368	
+   369	        key = f"session:{session_id}"
+   370	
+   371	        messages = await redis_client.lrange(key, 0, -1)
+   372	
+   373	        if len(messages) > 1:
+   374	            await redis_client.rpop(key)
+   375	
+   376	    @trace_session_operation("session.get_session_cost")
+   377	    async def get_session_cost(
+   378	        self,
+   379	        session_id: str,
+   380	    ) -> float:
+   381	        """获取 Session 的累计 LLM 成本。"""
+   382	
+   383	        key = f"session_cost:{session_id}"
+   384	
+   385	        cost = await redis_client.get(key)
+   386	
+   387	        if cost is None:
+   388	            return 0.0
+   389	
+   390	        return float(cost)
+   391	
+   392	    @trace_session_operation("session.remove_message")
+   393	    async def remove_message(
+   394	        self,
+   395	        session_id: str,
+   396	        role: str,
+   397	        content: str,
+   398	    ):
+   399	        """删除最后一条匹配指定角色和内容的消息"""
+   400	
+   401	        key = f"session:{session_id}"
+   402	
+   403	        message = {
+   404	            "role": role,
+   405	            "content": content,
+   406	        }
+   407	
+   408	        await redis_client.lrem(
+   409	            key,
+   410	            -1,
+   411	            json.dumps(message, ensure_ascii=False),
+   412	        )
+   413	
+   414	    @trace_session_operation("session.trim_messages")
+   415	    async def trim_messages(
+   416	        self,
+   417	        session_id: str,
+   418	        max_messages: int = 20,
+   419	    ):
+   420	        """保留 system prompt 和最近的消息"""
+   421	
+   422	        messages = await self.get_messages(session_id)
+   423	        system_message = messages[0]
+   424	        start = max(1, len(messages) - max_messages)
+   425	        if len(messages) > max_messages + 1:
+   426	            async with redis_client.pipeline(transaction=True) as pipe:
+   427	                pipe.ltrim(
+   428	                    f"session:{session_id}",
+   429	                    start,
+   430	                    -1,
+   431	                )
+   432	                pipe.lpush(
+   433	                    f"session:{session_id}",
+   434	                    json.dumps(system_message, ensure_ascii=False),
+   435	                )
+   436	                await pipe.execute()
+   437	
+   438	    @trace_session_operation("session.delete_session")
+   439	    async def delete_session(self, session_id: str) -> bool:
+   440	        """删除一个会话及其成本记录"""
+   441	
+   442	        result = await redis_client.delete(
+   443	            f"session:{session_id}",
+   444	            f"session_cost:{session_id}",
+   445	        )
+   446	
+   447	        return result > 0
+   448	
+   449	
+   450	# 创建全局会话管理器
+   451	session_manager = SessionManager()
+
+========== tests/test_concurrency.py ==========
+import asyncio
+
+import pytest
+
+from app.services.concurrency import (
+    ConcurrencyLimitTimeout,
+    LLMConcurrencyLimiter,
+)
+
+
+@pytest.mark.asyncio
+async def test_concurrency_limit():
+    """同时执行的任务数量不能超过并发上限。"""
+
+    limiter = LLMConcurrencyLimiter(
+        max_concurrency=2,
+        wait_timeout=1,
+    )
+
+    active = 0
+    max_active = 0
+
+    async def worker():
+        nonlocal active, max_active
+
+        async with limiter.acquire():
+            active += 1
+            max_active = max(max_active, active)
+
+            await asyncio.sleep(0.05)
+
+            active -= 1
+
+    await asyncio.gather(*(worker() for _ in range(6)))
+
+    assert max_active == 2
+    assert active == 0
+
+
+@pytest.mark.asyncio
+async def test_wait_timeout():
+    """许可被占满后，等待超时应抛出专用异常。"""
+
+    limiter = LLMConcurrencyLimiter(
+        max_concurrency=1,
+        wait_timeout=0.05,
+    )
+
+    async with limiter.acquire():
+        with pytest.raises(ConcurrencyLimitTimeout):
+            async with limiter.acquire():
+                pass
+
+
+@pytest.mark.asyncio
+async def test_permit_released_after_exception():
+    """任务发生异常后，许可必须释放。"""
+
+    limiter = LLMConcurrencyLimiter(
+        max_concurrency=1,
+        wait_timeout=0.1,
+    )
+
+    with pytest.raises(ValueError):
+        async with limiter.acquire():
+            raise ValueError("模拟请求异常")
+
+    # 如果许可没有释放，这里会等待超时
+    async with limiter.acquire():
+        assert True
+
+
+@pytest.mark.asyncio
+async def test_permit_released_after_cancellation():
+    """任务被取消后，许可必须释放。"""
+
+    limiter = LLMConcurrencyLimiter(
+        max_concurrency=1,
+        wait_timeout=0.1,
+    )
+
+    entered = asyncio.Event()
+
+    async def worker():
+        async with limiter.acquire():
+            entered.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(worker())
+
+    await entered.wait()
+
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # 取消后应该能立即重新获取许可
+    async with limiter.acquire():
+        assert True
+
+========== tests/test_global_concurrency.py ==========
+import asyncio
+import uuid
+
+import pytest
+
+from app.core.redis_client import redis_client
+from app.services.global_concurrency import (
+    GlobalConcurrencyLeaseLost,
+    GlobalConcurrencyWaitTimeout,
+    RedisGlobalConcurrencyLimiter,
+    GlobalConcurrencyBackendUnavailable,
+)
+
+
+def make_limiter(
+    *,
+    key=None,
+    max_concurrency=1,
+    wait_timeout=0.2,
+    lease_ttl=3,
+    renew_interval=0.5,
+    poll_interval=0.01,
+    redis_operation_timeout=2.0,
+):
+    return RedisGlobalConcurrencyLimiter(
+        max_concurrency=max_concurrency,
+        wait_timeout=wait_timeout,
+        lease_ttl=lease_ttl,
+        renew_interval=renew_interval,
+        poll_interval=poll_interval,
+        redis_operation_timeout=redis_operation_timeout,
+        redis_key=key or f"test:llm:global:{uuid.uuid4()}",
+    )
+
+
+@pytest.mark.asyncio
+async def test_two_limiter_instances_share_global_limit():
+    """两个独立 limiter 实例必须共享 Redis 全局并发额度。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+    limiter_a = make_limiter(key=key, max_concurrency=1)
+    limiter_b = make_limiter(key=key, max_concurrency=1)
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def first_worker():
+        async with limiter_a.acquire():
+            entered.set()
+            await release.wait()
+
+    task = asyncio.create_task(first_worker())
+
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+
+        with pytest.raises(GlobalConcurrencyWaitTimeout):
+            async with limiter_b.acquire():
+                pass
+    finally:
+        release.set()
+        await task
+        await redis_client.delete(key)
+
+
+@pytest.mark.asyncio
+async def test_permit_released_after_normal_exit():
+    """正常退出后，Redis 中的许可必须释放。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+    limiter = make_limiter(key=key)
+
+    try:
+        async with limiter.acquire():
+            assert await redis_client.zcard(key) == 1
+
+        assert await redis_client.zcard(key) == 0
+
+        # 释放后可以再次申请
+        async with limiter.acquire():
+            assert await redis_client.zcard(key) == 1
+    finally:
+        await redis_client.delete(key)
+
+
+@pytest.mark.asyncio
+async def test_permit_released_after_exception():
+    """业务异常发生后，许可必须释放。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+    limiter = make_limiter(key=key)
+
+    try:
+        with pytest.raises(ValueError):
+            async with limiter.acquire():
+                raise ValueError("模拟模型请求异常")
+
+        assert await redis_client.zcard(key) == 0
+
+        async with limiter.acquire():
+            assert await redis_client.zcard(key) == 1
+    finally:
+        await redis_client.delete(key)
+
+
+@pytest.mark.asyncio
+async def test_permit_released_after_cancellation():
+    """调用任务取消后，许可必须释放。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+    limiter = make_limiter(key=key)
+
+    entered = asyncio.Event()
+
+    async def worker():
+        async with limiter.acquire():
+            entered.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(worker())
+
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert await redis_client.zcard(key) == 0
+
+        async with limiter.acquire():
+            assert await redis_client.zcard(key) == 1
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await redis_client.delete(key)
+
+
+@pytest.mark.asyncio
+async def test_lease_is_renewed_for_long_running_request():
+    """请求持续时间超过 TTL 时，后台续租应保持许可有效。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+    limiter = make_limiter(
+        key=key,
+        lease_ttl=1,
+        renew_interval=0.2,
+        wait_timeout=1,
+    )
+
+    try:
+        async with limiter.acquire():
+            # 超过一个租约 TTL，续租任务应已执行多次
+            await asyncio.sleep(1.3)
+
+            assert await redis_client.zcard(key) == 1
+
+            # 另一个 limiter 仍然不能获取许可
+            another = make_limiter(
+                key=key,
+                max_concurrency=1,
+                wait_timeout=0.05,
+                lease_ttl=1,
+                renew_interval=0.2,
+            )
+
+            with pytest.raises(GlobalConcurrencyWaitTimeout):
+                async with another.acquire():
+                    pass
+    finally:
+        await redis_client.delete(key)
+
+
+@pytest.mark.asyncio
+async def test_lost_lease_cancels_owner_task():
+    """租约被外部删除后，续租必须发现丢失并终止持有许可的任务。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+    limiter = make_limiter(
+        key=key,
+        lease_ttl=3,
+        renew_interval=0.1,
+        wait_timeout=1,
+    )
+
+    entered = asyncio.Event()
+
+    async def worker():
+        async with limiter.acquire():
+            entered.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(worker())
+
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+
+        members = await redis_client.zrange(key, 0, -1)
+        assert len(members) == 1
+
+        # 模拟其他操作导致当前请求租约丢失
+        await redis_client.zrem(key, members[0])
+
+        with pytest.raises(GlobalConcurrencyLeaseLost):
+            await asyncio.wait_for(task, timeout=1)
+
+        assert await redis_client.zcard(key) == 0
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await redis_client.delete(key)
+
+
+@pytest.mark.asyncio
+async def test_expired_lease_is_reclaimed():
+    """已经过期的许可应被下一次申请自动清理。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+    limiter = make_limiter(
+        key=key,
+        lease_ttl=1,
+        renew_interval=0.2,
+    )
+
+    try:
+        # 模拟一个没有续租的旧 Worker 留下的租约
+        await redis_client.zadd(
+            key,
+            {"dead-worker-request": 0},
+        )
+
+        async with limiter.acquire():
+            members = await redis_client.zrange(key, 0, -1)
+            assert len(members) == 1
+            assert members[0] != "dead-worker-request"
+    finally:
+        await redis_client.delete(key)
+
+
+from app.services.global_concurrency import (
+    GlobalConcurrencyBackendUnavailable,
+)
+
+
+@pytest.mark.asyncio
+async def test_redis_backend_error_fails_closed(monkeypatch):
+    """申请许可时 Redis 不可用，必须拒绝请求，不能绕过限流。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+    limiter = make_limiter(key=key)
+
+    async def fake_eval(*args, **kwargs):
+        raise ConnectionError("模拟 Redis 连接失败")
+
+    monkeypatch.setattr(redis_client, "eval", fake_eval)
+
+    with pytest.raises(GlobalConcurrencyBackendUnavailable):
+        async with limiter.acquire():
+            pytest.fail("Redis 不可用时不应该进入业务代码")
+
+
+@pytest.mark.asyncio
+async def test_redis_renew_error_cancels_owner_task(monkeypatch):
+    """持有许可期间 Redis 续租失败，必须终止业务任务。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+    limiter = make_limiter(
+        key=key,
+        lease_ttl=3,
+        renew_interval=0.1,
+        wait_timeout=1,
+    )
+
+    entered = asyncio.Event()
+    original_eval = redis_client.eval
+    renew_calls = 0
+
+    async def fake_eval(script, *args, **kwargs):
+        nonlocal renew_calls
+
+        # 只让续租脚本失败；申请和释放仍使用真实 Redis。
+        if "ZSCORE" in script:
+            renew_calls += 1
+            raise ConnectionError("模拟续租时 Redis 连接失败")
+
+        return await original_eval(script, *args, **kwargs)
+
+    monkeypatch.setattr(redis_client, "eval", fake_eval)
+
+    async def worker():
+        async with limiter.acquire():
+            entered.set()
+            await asyncio.Event().wait()
+
+    try:
+        task = asyncio.create_task(worker())
+        await asyncio.wait_for(entered.wait(), timeout=1)
+
+        with pytest.raises(GlobalConcurrencyBackendUnavailable):
+            await asyncio.wait_for(task, timeout=1)
+
+        assert renew_calls >= 1
+    finally:
+        await redis_client.delete(key)
+
+
+@pytest.mark.asyncio
+async def test_redis_operation_timeout_fails_closed(monkeypatch):
+    """Redis 操作卡住时，必须在操作超时后 fail closed。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+
+    limiter = RedisGlobalConcurrencyLimiter(
+        max_concurrency=1,
+        wait_timeout=5,
+        lease_ttl=10,
+        renew_interval=2,
+        poll_interval=0.1,
+        redis_operation_timeout=0.1,
+        redis_key=key,
+    )
+
+    async def fake_eval(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(redis_client, "eval", fake_eval)
+
+    start = asyncio.get_running_loop().time()
+
+    with pytest.raises(GlobalConcurrencyBackendUnavailable):
+        async with limiter.acquire():
+            pytest.fail("Redis 操作超时后不应该进入业务代码")
+
+    elapsed = asyncio.get_running_loop().time() - start
+    assert elapsed < 1
+
+
+@pytest.mark.asyncio
+async def test_release_safely_survives_repeated_cancellation():
+    """释放任务启动后，即使外层任务再次取消，也应等待释放完成。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+    limiter = make_limiter(key=key)
+
+    release_started = asyncio.Event()
+    allow_release = asyncio.Event()
+    release_finished = asyncio.Event()
+
+    async def fake_release(member):
+        release_started.set()
+        await allow_release.wait()
+        release_finished.set()
+
+    limiter._release = fake_release
+
+    async def worker():
+        await limiter._release_safely("test-member")
+
+    task = asyncio.create_task(worker())
+
+    try:
+        await asyncio.wait_for(release_started.wait(), timeout=1)
+
+        task.cancel()
+        await asyncio.sleep(0)
+
+        # 再次取消外层任务
+        task.cancel()
+        await asyncio.sleep(0)
+
+        allow_release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+
+        assert release_finished.is_set()
+    finally:
+        allow_release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+@pytest.mark.asyncio
+async def test_unexpected_renew_error_cancels_owner_task(monkeypatch):
+    """续租出现非预期异常时，也必须终止业务任务。"""
+    key = f"test:llm:global:{uuid.uuid4()}"
+
+    limiter = make_limiter(
+        key=key,
+        lease_ttl=3,
+        renew_interval=0.1,
+        wait_timeout=1,
+    )
+
+    entered = asyncio.Event()
+
+    async def fake_renew(member):
+        raise RuntimeError("模拟未预期的续租异常")
+
+    monkeypatch.setattr(limiter, "_renew", fake_renew)
+
+    async def worker():
+        async with limiter.acquire():
+            entered.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(worker())
+
+    await asyncio.wait_for(entered.wait(), timeout=1)
+
+    with pytest.raises(GlobalConcurrencyBackendUnavailable):
+        await asyncio.wait_for(task, timeout=1)
+========== tests/test_llm_service.py ==========
+from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
+import pytest
+from app.core.config import settings
+
+from app.services.llm_service import LLMService
+from app.core.metrics import (
+    LLM_TOKENS_TOTAL,
+    LLM_REQUESTS_TOTAL,
+    LLM_ERRORS_TOTAL,
+    LLM_REQUEST_DURATION,
+    LLM_CACHE_TOKENS_TOTAL,
+    LLM_COST_TOTAL,
+)
+
+
+class FakeStream:
+    """用于测试的异步流对象。"""
+
+    def __init__(self, contents, error=None):
+        self.contents = contents
+        self.error = error
+        self.close = AsyncMock()
+
+    def __aiter__(self):
+        return self._generate()
+
+    async def _generate(self):
+        for content in self.contents:
+            yield MagicMock(choices=[MagicMock(delta=MagicMock(content=content))])
+
+        if self.error:
+            raise self.error
+
+
+@pytest.fixture
+def service():
+    """创建一个不连接真实模型服务的 LLMService。"""
+    with patch("app.services.llm_service.OpenAI"), patch(
+        "app.services.llm_service.AsyncOpenAI"
+    ):
+        return LLMService()
+
+
+@pytest.mark.unit
+def test_chat_returns_content(service):
+    """同步聊天正常返回模型内容。"""
+    service.client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="你好"))]
+    )
+
+    result = service.chat([{"role": "user", "content": "你好"}])
+
+    assert result == "你好"
+
+
+@pytest.mark.unit
+def test_chat_returns_empty_string_when_content_is_none(service):
+    """同步聊天内容为 None 时返回空字符串。"""
+    service.client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content=None))]
+    )
+
+    result = service.chat([{"role": "user", "content": "你好"}])
+
+    assert result == ""
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_async_returns_content(service):
+    """异步聊天正常返回模型内容。"""
+    service.async_client.chat.completions.create = AsyncMock(
+        return_value=MagicMock(
+            choices=[MagicMock(message=MagicMock(content="异步回答"))]
+        )
+    )
+
+    result = await service.chat_async([{"role": "user", "content": "你好"}])
+
+    assert result == "异步回答"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_async_returns_empty_string_when_content_is_none(service):
+    """异步聊天内容为 None 时返回空字符串。"""
+    service.async_client.chat.completions.create = AsyncMock(
+        return_value=MagicMock(choices=[MagicMock(message=MagicMock(content=None))])
+    )
+
+    result = await service.chat_async([{"role": "user", "content": "你好"}])
+
+    assert result == ""
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_returns_chunks(service):
+    """流式聊天正常输出多个文本片段，并关闭 stream。"""
+    stream = FakeStream(["你好", "世界"])
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=stream)
+
+    result = [
+        content
+        async for content in service.chat_stream([{"role": "user", "content": "你好"}])
+    ]
+
+    assert result == ["你好", "世界"]
+    stream.close.assert_awaited_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_skips_empty_content(service):
+    """流式聊天跳过空内容片段。"""
+    stream = FakeStream(["你好", None, "", "世界"])
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=stream)
+
+    result = [
+        content
+        async for content in service.chat_stream([{"role": "user", "content": "你好"}])
+    ]
+
+    assert result == ["你好", "世界"]
+    stream.close.assert_awaited_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_closes_stream_when_error_occurs(service):
+    """流式读取发生异常时仍然关闭 stream。"""
+    stream = FakeStream(
+        ["第一段"],
+        error=RuntimeError("模拟流式读取异常"),
+    )
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=stream)
+
+    async def consume():
+        result = []
+        async for content in service.chat_stream([{"role": "user", "content": "你好"}]):
+            result.append(content)
+        return result
+
+    with pytest.raises(RuntimeError, match="模拟流式读取异常"):
+        await consume()
+
+    stream.close.assert_awaited_once()
+
+
+def test_record_usage():
+    usage = MagicMock(
+        prompt_tokens=100,
+        completion_tokens=50,
+        prompt_cache_hit_tokens=60,
+        prompt_cache_miss_tokens=40,
+    )
+
+    before_input = LLM_TOKENS_TOTAL.labels(direction="input")._value.get()
+
+    before_output = LLM_TOKENS_TOTAL.labels(direction="output")._value.get()
+
+    before_hit = LLM_CACHE_TOKENS_TOTAL.labels(cache_type="hit")._value.get()
+
+    before_miss = LLM_CACHE_TOKENS_TOTAL.labels(cache_type="miss")._value.get()
+
+    before_cost_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    before_cost_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    before_cost_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    from unittest.mock import patch
+
+    with patch.object(LLMService, "_is_peak_hours", return_value=False):
+        LLMService._record_usage(
+            usage,
+            model=settings.deepseek_model,
+        )
+
+    after_input = LLM_TOKENS_TOTAL.labels(direction="input")._value.get()
+
+    after_output = LLM_TOKENS_TOTAL.labels(direction="output")._value.get()
+    after_hit = LLM_CACHE_TOKENS_TOTAL.labels(cache_type="hit")._value.get()
+
+    after_miss = LLM_CACHE_TOKENS_TOTAL.labels(cache_type="miss")._value.get()
+    after_cost_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    after_cost_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    after_cost_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    assert after_cost_hit - before_cost_hit == pytest.approx(0.0000012)
+    assert after_cost_miss - before_cost_miss == pytest.approx(0.00004)
+    assert after_cost_output - before_cost_output == pytest.approx(0.0002)
+    assert after_hit - before_hit == 60
+    assert after_miss - before_miss == 40
+    assert after_input - before_input == 100
+    assert after_output - before_output == 50
+
+
+def test_record_usage_peak_hours():
+    usage = MagicMock(
+        prompt_tokens=100,
+        completion_tokens=50,
+        prompt_cache_hit_tokens=60,
+        prompt_cache_miss_tokens=40,
+    )
+
+    before_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    before_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    before_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    with patch.object(LLMService, "_is_peak_hours", return_value=True):
+        LLMService._record_usage(
+            usage,
+            model=settings.deepseek_model,
+        )
+
+    after_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    after_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    after_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    assert after_hit - before_hit == pytest.approx(0.0000024)
+    assert after_miss - before_miss == pytest.approx(0.00008)
+    assert after_output - before_output == pytest.approx(0.0004)
+
+
+def test_chat_increments_request_counter(service):
+    before = LLM_REQUESTS_TOTAL.labels(method="chat")._value.get()
+
+    service.client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="Hello"))],
+        usage=None,
+    )
+
+    result = service.chat([{"role": "user", "content": "Hi"}])
+
+    after = LLM_REQUESTS_TOTAL.labels(method="chat")._value.get()
+
+    assert result == "Hello"
+    assert after - before == 1
+
+
+def test_chat_records_request_duration(service):
+    def get_count():
+        for metric in LLM_REQUEST_DURATION.collect():
+            for sample in metric.samples:
+                if (
+                    sample.name == "llm_request_duration_seconds_count"
+                    and sample.labels.get("method") == "chat"
+                ):
+                    return sample.value
+        return 0
+
+    before_count = get_count()
+
+    service.client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="Hello"))],
+        usage=None,
+    )
+
+    result = service.chat([{"role": "user", "content": "Hi"}])
+
+    after_count = get_count()
+
+    assert result == "Hello"
+    assert after_count - before_count == 1
+
+
+def test_chat_increments_error_counter(service):
+    before = LLM_ERRORS_TOTAL.labels(method="chat")._value.get()
+
+    service.client.chat.completions.create.side_effect = RuntimeError(
+        "DeepSeek API error"
+    )
+
+    with pytest.raises(RuntimeError, match="DeepSeek API error"):
+        service.chat([{"role": "user", "content": "Hi"}])
+
+    after = LLM_ERRORS_TOTAL.labels(method="chat")._value.get()
+
+    assert after - before == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_async_increments_request_counter(service):
+    before = LLM_REQUESTS_TOTAL.labels(method="chat_async")._value.get()
+
+    service.async_client.chat.completions.create = AsyncMock(
+        return_value=MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Hello"))],
+            usage=None,
+        )
+    )
+
+    result = await service.chat_async([{"role": "user", "content": "Hi"}])
+
+    after = LLM_REQUESTS_TOTAL.labels(method="chat_async")._value.get()
+
+    assert result == "Hello"
+    assert after - before == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_async_increments_error_counter(service):
+    before = LLM_ERRORS_TOTAL.labels(method="chat_async")._value.get()
+
+    service.async_client.chat.completions.create = AsyncMock(
+        side_effect=RuntimeError("DeepSeek API error")
+    )
+
+    with pytest.raises(RuntimeError, match="DeepSeek API error"):
+        await service.chat_async([{"role": "user", "content": "Hi"}])
+
+    after = LLM_ERRORS_TOTAL.labels(method="chat_async")._value.get()
+
+    assert after - before == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_increments_request_counter(service):
+    before = LLM_REQUESTS_TOTAL.labels(method="chat_stream")._value.get()
+
+    fake_stream = FakeStream(["Hello", " World"])
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=fake_stream)
+
+    result = [
+        chunk
+        async for chunk in service.chat_stream([{"role": "user", "content": "Hi"}])
+    ]
+
+    after = LLM_REQUESTS_TOTAL.labels(method="chat_stream")._value.get()
+
+    assert result == ["Hello", " World"]
+    assert after - before == 1
+    fake_stream.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_increments_error_counter(service):
+    before = LLM_ERRORS_TOTAL.labels(method="chat_stream")._value.get()
+
+    fake_stream = FakeStream(
+        ["Hello"],
+        error=RuntimeError("DeepSeek stream error"),
+    )
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=fake_stream)
+
+    with pytest.raises(RuntimeError, match="DeepSeek stream error"):
+        async for _ in service.chat_stream([{"role": "user", "content": "Hi"}]):
+            pass
+
+    after = LLM_ERRORS_TOTAL.labels(method="chat_stream")._value.get()
+
+    assert after - before == 1
+    fake_stream.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_records_token_usage(service):
+    before_input = LLM_TOKENS_TOTAL.labels(direction="input")._value.get()
+
+    before_output = LLM_TOKENS_TOTAL.labels(direction="output")._value.get()
+
+    usage_chunk = MagicMock(
+        choices=[],
+        usage=MagicMock(
+            prompt_tokens=120,
+            completion_tokens=80,
+        ),
+    )
+
+    class UsageStream:
+        def __init__(self):
+            self.close = AsyncMock()
+
+        def __aiter__(self):
+            async def generate():
+                yield usage_chunk
+
+            return generate()
+
+    fake_stream = UsageStream()
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=fake_stream)
+
+    result = [
+        chunk
+        async for chunk in service.chat_stream([{"role": "user", "content": "Hi"}])
+    ]
+
+    after_input = LLM_TOKENS_TOTAL.labels(direction="input")._value.get()
+
+    after_output = LLM_TOKENS_TOTAL.labels(direction="output")._value.get()
+
+    assert result == []
+    assert after_input - before_input == 120
+    assert after_output - before_output == 80
+    fake_stream.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_chat_async_records_request_duration(service):
+    def get_count():
+        for metric in LLM_REQUEST_DURATION.collect():
+            for sample in metric.samples:
+                if (
+                    sample.name == "llm_request_duration_seconds_count"
+                    and sample.labels.get("method") == "chat_async"
+                ):
+                    return sample.value
+        return 0
+
+    before_count = get_count()
+
+    service.async_client.chat.completions.create = AsyncMock(
+        return_value=MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Hello"))],
+            usage=None,
+        )
+    )
+
+    result = await service.chat_async([{"role": "user", "content": "Hi"}])
+
+    after_count = get_count()
+
+    assert result == "Hello"
+    assert after_count - before_count == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_records_request_duration(service):
+    def get_count():
+        for metric in LLM_REQUEST_DURATION.collect():
+            for sample in metric.samples:
+                if (
+                    sample.name == "llm_request_duration_seconds_count"
+                    and sample.labels.get("method") == "chat_stream"
+                ):
+                    return sample.value
+        return 0
+
+    before_count = get_count()
+
+    fake_stream = FakeStream(["Hello", " World"])
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=fake_stream)
+
+    result = [
+        chunk
+        async for chunk in service.chat_stream([{"role": "user", "content": "Hi"}])
+    ]
+
+    after_count = get_count()
+
+    assert result == ["Hello", " World"]
+    assert after_count - before_count == 1
+    fake_stream.close.assert_awaited_once()
+
+
+def test_record_usage_without_cache_tokens():
+    usage = MagicMock(
+        prompt_tokens=100,
+        completion_tokens=50,
+        prompt_cache_hit_tokens=None,
+        prompt_cache_miss_tokens=None,
+    )
+
+    before_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    before_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    before_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    with patch.object(LLMService, "_is_peak_hours", return_value=False):
+        LLMService._record_usage(
+            usage,
+            model=settings.deepseek_model,
+        )
+
+    after_hit = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_hit",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    after_miss = LLM_COST_TOTAL.labels(
+        cost_type="input_cache_miss",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    after_output = LLM_COST_TOTAL.labels(
+        cost_type="output",
+        currency="CNY",
+        model=settings.deepseek_model,
+    )._value.get()
+
+    assert after_hit - before_hit == 0
+    assert after_miss - before_miss == 0
+    assert after_output - before_output == pytest.approx(0.0002)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_retries_when_stream_creation_fails(service):
+    """创建 stream 失败时，应重试并最终成功。"""
+    from openai import APITimeoutError
+    import httpx
+
+    request = httpx.Request(
+        "POST",
+        "https://api.deepseek.com/chat/completions",
+    )
+    stream = FakeStream(["成功"])
+
+    service.async_client.chat.completions.create = AsyncMock(
+        side_effect=[
+            APITimeoutError(request=request),
+            stream,
+        ]
+    )
+
+    result = [
+        chunk
+        async for chunk in service.chat_stream([{"role": "user", "content": "Hi"}])
+    ]
+
+    assert result == ["成功"]
+    assert service.async_client.chat.completions.create.await_count == 2
+    stream.close.assert_awaited_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_does_not_retry_after_output(service):
+    """已经输出内容后发生异常，不应重新创建 stream。"""
+    stream = FakeStream(
+        ["第一段"],
+        error=RuntimeError("流读取失败"),
+    )
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=stream)
+
+    received = []
+
+    with pytest.raises(RuntimeError, match="流读取失败"):
+        async for chunk in service.chat_stream([{"role": "user", "content": "Hi"}]):
+            received.append(chunk)
+
+    assert received == ["第一段"]
+    service.async_client.chat.completions.create.assert_awaited_once()
+    stream.close.assert_awaited_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_closes_stream_on_cancellation(service):
+    """流式消费被取消时，应关闭底层 stream。"""
+    import asyncio
+
+    started = asyncio.Event()
+
+    class BlockingStream:
+        def __init__(self):
+            self.close = AsyncMock()
+
+        def __aiter__(self):
+            async def generate():
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="第一段"))],
+                    usage=None,
+                )
+                started.set()
+                await asyncio.Event().wait()
+
+            return generate()
+
+    stream = BlockingStream()
+
+    service.async_client.chat.completions.create = AsyncMock(return_value=stream)
+
+    async def consume():
+        async for _ in service.chat_stream([{"role": "user", "content": "Hi"}]):
+            pass
+
+    task = asyncio.create_task(consume())
+
+    await asyncio.wait_for(started.wait(), timeout=3)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    stream.close.assert_awaited_once()
+    service.async_client.chat.completions.create.assert_awaited_once()
+
+========== tests/test_retry.py ==========
+import asyncio
+
+import httpx
+import pytest
+from openai import APITimeoutError, RateLimitError, InternalServerError
+
+from app.services.retry import run_with_retry, run_with_retry_sync
+
+
+@pytest.mark.asyncio
+async def test_retry_succeeds_after_timeout(monkeypatch):
+    calls = 0
+    retry_count = 0
+    timeout_count = 0
+
+    async def operation():
+        nonlocal calls
+        calls += 1
+
+        if calls == 1:
+            raise APITimeoutError(
+                request=httpx.Request(
+                    method="POST",
+                    url="https://api.deepseek.com/chat/completions",
+                )
+            )
+
+        return "ok"
+
+    def on_retry(exc):
+        nonlocal retry_count
+        retry_count += 1
+
+    def on_timeout():
+        nonlocal timeout_count
+        timeout_count += 1
+
+    async def no_sleep(delay):
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+
+    result = await run_with_retry(
+        operation,
+        max_retries=2,
+        base_delay=0.1,
+        max_delay=1.0,
+        on_retry=on_retry,
+        on_timeout=on_timeout,
+    )
+
+    assert result == "ok"
+    assert calls == 2
+    assert retry_count == 1
+    assert timeout_count == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_succeeds_after_rate_limit(monkeypatch):
+    calls = 0
+
+    async def operation():
+        nonlocal calls
+        calls += 1
+
+        if calls == 1:
+            raise RateLimitError(
+                message="rate limited",
+                response=httpx.Response(
+                    429,
+                    request=httpx.Request("POST", "https://example.com"),
+                ),
+                body=None,
+            )
+
+        return "ok"
+
+    async def no_sleep(delay):
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+
+    result = await run_with_retry(
+        operation,
+        max_retries=2,
+        base_delay=0.1,
+        max_delay=1.0,
+    )
+
+    assert result == "ok"
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_succeeds_after_server_error(monkeypatch):
+    calls = 0
+
+    async def operation():
+        nonlocal calls
+        calls += 1
+
+        if calls == 1:
+            raise InternalServerError(
+                message="server error",
+                response=httpx.Response(
+                    500,
+                    request=httpx.Request("POST", "https://example.com"),
+                ),
+                body=None,
+            )
+
+        return "ok"
+
+    async def no_sleep(delay):
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+
+    result = await run_with_retry(
+        operation,
+        max_retries=2,
+        base_delay=0.1,
+        max_delay=1.0,
+    )
+
+    assert result == "ok"
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_non_retryable_error_is_not_retried():
+    calls = 0
+
+    async def operation():
+        nonlocal calls
+        calls += 1
+        raise ValueError("invalid request")
+
+    with pytest.raises(ValueError):
+        await run_with_retry(
+            operation,
+            max_retries=2,
+            base_delay=0.1,
+            max_delay=1.0,
+        )
+
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_exhausted_calls_final_failure(monkeypatch):
+    calls = 0
+    failures = 0
+
+    async def operation():
+        nonlocal calls
+        calls += 1
+        raise APITimeoutError(
+            request=httpx.Request(
+                method="POST",
+                url="https://api.deepseek.com/chat/completions",
+            )
+        )
+
+    def on_final_failure():
+        nonlocal failures
+        failures += 1
+
+    async def no_sleep(delay):
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+
+    with pytest.raises(APITimeoutError):
+        await run_with_retry(
+            operation,
+            max_retries=2,
+            base_delay=0.1,
+            max_delay=1.0,
+            on_final_failure=on_final_failure,
+        )
+
+    assert calls == 3
+    assert failures == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_delay_uses_exponential_backoff(monkeypatch):
+    calls = 0
+    delays = []
+
+    async def operation():
+        nonlocal calls
+        calls += 1
+        if calls <= 3:
+            raise APITimeoutError(
+                request=httpx.Request(
+                    method="POST",
+                    url="https://api.deepseek.com/chat/completions",
+                )
+            )
+        return "ok"
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    result = await run_with_retry(
+        operation,
+        max_retries=3,
+        base_delay=0.5,
+        max_delay=2.0,
+    )
+
+    assert result == "ok"
+    assert delays == [0.5, 1.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_error_is_not_retried():
+    calls = 0
+
+    async def operation():
+        nonlocal calls
+        calls += 1
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_with_retry(
+            operation,
+            max_retries=2,
+            base_delay=0.1,
+            max_delay=1.0,
+        )
+
+    assert calls == 1
+
+import pytest
+import httpx
+from openai import APITimeoutError
+
+from app.services.retry import run_with_retry
+from app.core.metrics import (
+    LLM_REQUEST_RETRIES,
+    LLM_REQUEST_TIMEOUTS,
+    LLM_REQUEST_FAILURES,
+)
+
+
+@pytest.mark.asyncio
+async def test_retry_metrics_are_incremented():
+    model = "retry-test-model"
+
+    before_retry = LLM_REQUEST_RETRIES.labels(model=model)._value.get()
+    before_timeout = LLM_REQUEST_TIMEOUTS.labels(model=model)._value.get()
+    before_failure = LLM_REQUEST_FAILURES.labels(model=model)._value.get()
+
+    async def operation():
+        raise APITimeoutError(
+            request=httpx.Request(
+                "POST",
+                "https://api.deepseek.com/chat/completions",
+            )
+        )
+
+    with pytest.raises(APITimeoutError):
+        await run_with_retry(
+            operation,
+            max_retries=2,
+            base_delay=0,
+            max_delay=0,
+            on_retry=lambda exc: LLM_REQUEST_RETRIES.labels(model=model).inc(),
+            on_timeout=lambda: LLM_REQUEST_TIMEOUTS.labels(model=model).inc(),
+            on_final_failure=lambda: LLM_REQUEST_FAILURES.labels(model=model).inc(),
+        )
+
+    assert LLM_REQUEST_RETRIES.labels(model=model)._value.get() - before_retry == 2
+    assert LLM_REQUEST_TIMEOUTS.labels(model=model)._value.get() - before_timeout == 3
+    assert LLM_REQUEST_FAILURES.labels(model=model)._value.get() - before_failure == 1
+
+def test_sync_retry_succeeds_after_timeout(monkeypatch):
+    calls = 0
+    retries = 0
+    timeouts = 0
+
+    def operation():
+        nonlocal calls
+        calls += 1
+
+        if calls == 1:
+            raise APITimeoutError(
+                request=httpx.Request(
+                    "POST",
+                    "https://api.deepseek.com/chat/completions",
+                )
+            )
+
+        return "ok"
+
+    def on_retry(exc):
+        nonlocal retries
+        retries += 1
+
+    def on_timeout():
+        nonlocal timeouts
+        timeouts += 1
+
+    monkeypatch.setattr("app.services.retry.time.sleep", lambda delay: None)
+
+    result = run_with_retry_sync(
+        operation,
+        max_retries=2,
+        base_delay=0.1,
+        max_delay=1.0,
+        on_retry=on_retry,
+        on_timeout=on_timeout,
+    )
+
+    assert result == "ok"
+    assert calls == 2
+    assert retries == 1
+    assert timeouts == 1
+
+
+def test_sync_non_retryable_error_is_not_retried():
+    calls = 0
+
+    def operation():
+        nonlocal calls
+        calls += 1
+        raise ValueError("invalid request")
+
+    with pytest.raises(ValueError):
+        run_with_retry_sync(
+            operation,
+            max_retries=2,
+            base_delay=0.1,
+            max_delay=1.0,
+        )
+
+    assert calls == 1
+
+
+def test_sync_retry_exhausted_calls_final_failure(monkeypatch):
+    calls = 0
+    retries = 0
+    timeouts = 0
+    failures = 0
+
+    def operation():
+        nonlocal calls
+        calls += 1
+        raise APITimeoutError(
+            request=httpx.Request(
+                "POST",
+                "https://api.deepseek.com/chat/completions",
+            )
+        )
+
+    def on_retry(exc):
+        nonlocal retries
+        retries += 1
+
+    def on_timeout():
+        nonlocal timeouts
+        timeouts += 1
+
+    def on_final_failure():
+        nonlocal failures
+        failures += 1
+
+    monkeypatch.setattr("app.services.retry.time.sleep", lambda delay: None)
+
+    with pytest.raises(APITimeoutError):
+        run_with_retry_sync(
+            operation,
+            max_retries=2,
+            base_delay=0.1,
+            max_delay=1.0,
+            on_retry=on_retry,
+            on_timeout=on_timeout,
+            on_final_failure=on_final_failure,
+        )
+
+    assert calls == 3
+    assert retries == 2
+    assert timeouts == 3
+    assert failures == 1
+========== tests/test_lock_renew_failure.py ==========
+import asyncio
+from unittest.mock import AsyncMock
+from app.sessions.manager import session_manager
+from unittest.mock import patch
+
+import pytest
+
+import app.sessions.manager as manager_module
+from app.sessions.manager import SessionManager, LockRenewalError
+
+
+class FakeLock:
+    def __init__(self):
+        self.extend_called = False
+        self.owned_called = False
+        self.release_called = False
+
+    async def acquire(self):
+        return True
+
+    async def extend(self, seconds, replace_ttl=False):
+        self.extend_called = True
+        raise RuntimeError("模拟 Redis 锁续期失败")
+
+    async def owned(self):
+        self.owned_called = True
+        return True
+
+    async def release(self):
+        self.release_called = True
+        return True
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_lock_renew_failure_stops_business_task():
+    fake_lock = FakeLock()
+    manager = SessionManager()
+
+    business_stopped = False
+    business_error = None
+
+    with patch.object(
+        manager_module.redis_client,
+        "lock",
+        return_value=fake_lock,
+    ):
+
+        async def fake_renew_lock(lock):
+            await lock.extend(60, replace_ttl=True)
+
+        manager._renew_lock = fake_renew_lock
+
+        async def business_task():
+            nonlocal business_stopped, business_error
+
+            try:
+                async with manager.session_lock("test-renew-failure"):
+                    while True:
+                        await asyncio.sleep(0.1)
+
+            except LockRenewalError as exc:
+                business_stopped = True
+                business_error = str(exc)
+
+        import asyncio
+
+        await business_task()
+
+    assert fake_lock.extend_called
+    assert business_stopped
+    assert business_error
+    assert fake_lock.owned_called
+    assert fake_lock.release_called
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_renew_lock_success():
+    """锁续期成功后，继续等待下一次续期。"""
+
+    lock = AsyncMock()
+    sleep_calls = 0
+
+    async def fake_sleep(seconds):
+        nonlocal sleep_calls
+        sleep_calls += 1
+
+        if sleep_calls == 2:
+            raise asyncio.CancelledError
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            "app.sessions.manager.asyncio.sleep",
+            fake_sleep,
+        )
+
+        with pytest.raises(asyncio.CancelledError):
+            await session_manager._renew_lock(lock)
+
+    assert lock.extend.await_count == 1
+    lock.extend.assert_awaited_once_with(
+        60,
+        replace_ttl=True,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_renew_lock_cancelled():
+    """Redis 锁续期时收到取消异常，应正常传播。"""
+
+    lock = AsyncMock()
+    lock.extend.side_effect = asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await session_manager._renew_lock(lock)
+
+    lock.extend.assert_awaited_once_with(
+        60,
+        replace_ttl=True,
+    )
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_renew_lock_extend_failure():
+    """Redis extend 失败时，应记录异常并重新抛出。"""
+
+    lock = AsyncMock()
+    lock.extend.side_effect = RuntimeError("模拟 Redis 续期失败")
+
+    async def fake_sleep(seconds):
+        return None
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            "app.sessions.manager.asyncio.sleep",
+            fake_sleep,
+        )
+
+        with pytest.raises(
+            RuntimeError,
+            match="模拟 Redis 续期失败",
+        ):
+            await session_manager._renew_lock(lock)
+
+    lock.extend.assert_awaited_once_with(
+        60,
+        replace_ttl=True,
+    )
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_session_lock_does_not_release_unowned_lock():
+    """锁不属于当前任务时，不应释放锁。"""
+
+    from unittest.mock import AsyncMock, patch
+
+    fake_lock = AsyncMock()
+    fake_lock.acquire.return_value = True
+    fake_lock.owned.return_value = False
+
+    async def fake_renew_lock(lock):
+        await asyncio.Event().wait()
+
+    with patch(
+        "app.sessions.manager.redis_client.lock",
+        return_value=fake_lock,
+    ), patch.object(
+        session_manager,
+        "_renew_lock",
+        side_effect=fake_renew_lock,
+    ):
+        async with session_manager.session_lock("test-session"):
+            pass
+
+    fake_lock.owned.assert_awaited_once()
+    fake_lock.release.assert_not_awaited()
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_session_lock_handles_cleanup_error(caplog):
+    """锁清理发生异常时，应记录日志并结束清理流程。"""
+
+    import logging
+    from unittest.mock import AsyncMock, patch
+
+    fake_lock = AsyncMock()
+    fake_lock.acquire.return_value = True
+    fake_lock.owned.side_effect = RuntimeError(
+        "模拟锁所有权检查失败"
+    )
+
+    async def fake_renew_lock(lock):
+        await asyncio.Event().wait()
+
+    with patch(
+        "app.sessions.manager.redis_client.lock",
+        return_value=fake_lock,
+    ), patch.object(
+        session_manager,
+        "_renew_lock",
+        side_effect=fake_renew_lock,
+    ):
+        with caplog.at_level(logging.ERROR):
+            async with session_manager.session_lock("test-session"):
+                pass
+
+    fake_lock.owned.assert_awaited_once()
+    fake_lock.release.assert_not_awaited()
+
+    assert "Redis 锁清理失败" in caplog.text
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_session_lock_propagates_external_cancellation():
+    """外部取消应正常传播，不应转换成 LockRenewalError。"""
+
+    from unittest.mock import AsyncMock, patch
+
+    from app.sessions.manager import LockRenewalError
+
+    fake_lock = AsyncMock()
+    fake_lock.acquire.return_value = True
+    fake_lock.owned.return_value = True
+
+    async def fake_renew_lock(lock):
+        await asyncio.Event().wait()
+
+    with patch(
+        "app.sessions.manager.redis_client.lock",
+        return_value=fake_lock,
+    ), patch.object(
+        session_manager,
+        "_renew_lock",
+        side_effect=fake_renew_lock,
+    ):
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            async with session_manager.session_lock("test-session"):
+                raise asyncio.CancelledError("客户端主动断开")
+
+    assert exc_info.value.args == ("客户端主动断开",)
+    fake_lock.release.assert_awaited_once()
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_renew_done_callback_ignores_error_during_cleanup():
+    """清理开始后，续期回调不应再次取消业务任务。"""
+
+    from unittest.mock import AsyncMock, patch
+
+    fake_lock = AsyncMock()
+    fake_lock.acquire.return_value = True
+    fake_lock.owned.return_value = True
+
+    async def fake_renew_lock(lock):
+        await asyncio.Event().wait()
+
+    with patch(
+        "app.sessions.manager.redis_client.lock",
+        return_value=fake_lock,
+    ), patch.object(
+        session_manager,
+        "_renew_lock",
+        side_effect=fake_renew_lock,
+    ):
+        async with session_manager.session_lock("test-session"):
+            pass
+
+    fake_lock.release.assert_awaited_once()
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_renew_done_callback_ignores_error_after_cleanup_started():
+    """清理开始后，续期任务异常不应再次取消业务任务。"""
+
+    from unittest.mock import AsyncMock, patch
+
+    fake_lock = AsyncMock()
+    fake_lock.acquire.return_value = True
+    fake_lock.owned.return_value = True
+
+    renew_started = asyncio.Event()
+    allow_renew_failure = asyncio.Event()
+
+    async def fake_renew_lock(lock):
+        renew_started.set()
+        await allow_renew_failure.wait()
+        raise RuntimeError("清理期间模拟续期异常")
+
+    with patch(
+        "app.sessions.manager.redis_client.lock",
+        return_value=fake_lock,
+    ), patch.object(
+        session_manager,
+        "_renew_lock",
+        side_effect=fake_renew_lock,
+    ):
+        async with session_manager.session_lock("test-session"):
+            await renew_started.wait()
+
+            # 主动进入 finally 清理阶段之前，
+            # 让续期任务准备抛出异常。
+            allow_renew_failure.set()
+
+            # 给续期任务一个事件循环调度机会。
+            await asyncio.sleep(0)
+
+        # 退出上下文后，等待 done callback 执行。
+        await asyncio.sleep(0)
+
+    fake_lock.release.assert_awaited_once()
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_renew_done_callback_returns_when_no_exception():
+    """续期任务正常结束时，done callback 不应取消业务任务。"""
+
+    from unittest.mock import AsyncMock, patch
+
+    fake_lock = AsyncMock()
+    fake_lock.acquire.return_value = True
+    fake_lock.owned.return_value = True
+
+    renew_started = asyncio.Event()
+    finish_renew = asyncio.Event()
+    callback_finished = asyncio.Event()
+
+    async def fake_renew_lock(lock):
+        renew_started.set()
+        await finish_renew.wait()
+        return None
+
+    original_create_task = asyncio.create_task
+
+    def tracked_create_task(coro, **kwargs):
+        task = original_create_task(coro, **kwargs)
+
+        def mark_done(_):
+            callback_finished.set()
+
+        # 这里的 callback 在 session_lock 自己注册的 callback 后执行
+        task.add_done_callback(mark_done)
+        return task
+
+    with patch(
+        "app.sessions.manager.redis_client.lock",
+        return_value=fake_lock,
+    ), patch.object(
+        session_manager,
+        "_renew_lock",
+        side_effect=fake_renew_lock,
+    ), patch(
+        "app.sessions.manager.asyncio.create_task",
+        side_effect=tracked_create_task,
+    ):
+        async with session_manager.session_lock("test-session"):
+            await renew_started.wait()
+            finish_renew.set()
+
+            # 确认续期任务结束，且前面的业务 callback 已执行
+            await asyncio.wait_for(
+                callback_finished.wait(),
+                timeout=2,
+            )
+
+        fake_lock.release.assert_awaited_once()
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_session_lock_handles_cleanup_cancelled(caplog):
+    """测试锁清理阶段收到 CancelledError 时记录日志。"""
+
+    import logging
+    from unittest.mock import AsyncMock, patch
+
+    fake_lock = AsyncMock()
+    fake_lock.acquire.return_value = True
+
+    # cleanup() 执行 lock.owned() 时模拟取消
+    fake_lock.owned.side_effect = asyncio.CancelledError(
+        "模拟锁清理阶段取消"
+    )
+
+    async def fake_renew_lock(lock):
+        await asyncio.Event().wait()
+
+    with patch(
+        "app.sessions.manager.redis_client.lock",
+        return_value=fake_lock,
+    ), patch.object(
+        session_manager,
+        "_renew_lock",
+        side_effect=fake_renew_lock,
+    ):
+        with caplog.at_level(logging.ERROR):
+            async with session_manager.session_lock("test-session"):
+                pass
+
+    assert fake_lock.owned.await_count == 1
+
+    # 取消发生在 cleanup() 内部，外层捕获并记录日志
+    assert "Redis 锁清理被取消" in caplog.text
+
+    # owned() 被取消，因此不会继续释放锁
+    fake_lock.release.assert_not_awaited()

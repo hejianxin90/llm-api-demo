@@ -54,3 +54,5 @@ groups:
         annotations:
           summary: "LLM API Pod memory usage is high"
           description: "Pod {{ $labels.pod }} memory usage is above 80% of its memory limit for 5 minutes."
+
+# CI validation: branch protection test.

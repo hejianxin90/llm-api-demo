@@ -1,6 +1,6 @@
 import asyncio
 import uuid
-
+from unittest.mock import  patch
 import pytest
 
 from app.core.redis_client import redis_client
@@ -371,6 +371,7 @@ async def test_release_safely_survives_repeated_cancellation():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+
 @pytest.mark.asyncio
 async def test_unexpected_renew_error_cancels_owner_task(monkeypatch):
     """续租出现非预期异常时，也必须终止业务任务。"""
@@ -401,3 +402,177 @@ async def test_unexpected_renew_error_cancels_owner_task(monkeypatch):
 
     with pytest.raises(GlobalConcurrencyBackendUnavailable):
         await asyncio.wait_for(task, timeout=1)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"max_concurrency": 0}, "max_concurrency 必须大于或等于 1"),
+        ({"wait_timeout": 0}, "wait_timeout 必须大于 0"),
+        ({"lease_ttl": 0}, "lease_ttl 必须大于 0"),
+        ({"renew_interval": 0}, "renew_interval 必须大于 0"),
+        (
+            {"lease_ttl": 1, "renew_interval": 1},
+            "renew_interval 必须小于 lease_ttl",
+        ),
+        ({"poll_interval": 0}, "poll_interval 必须大于 0"),
+        (
+            {"redis_operation_timeout": 0},
+            "redis_operation_timeout 必须大于 0",
+        ),
+    ],
+)
+def test_global_limiter_rejects_invalid_configuration(overrides, message):
+    """全局并发限制器拒绝无效配置。"""
+    config = {
+        "max_concurrency": 1,
+        "wait_timeout": 1,
+        "lease_ttl": 3,
+        "renew_interval": 0.5,
+        "poll_interval": 0.1,
+        "redis_operation_timeout": 1,
+    }
+    config.update(overrides)
+
+    with pytest.raises(ValueError, match=message):
+        RedisGlobalConcurrencyLimiter(**config)
+
+
+@pytest.mark.asyncio
+async def test_eval_propagates_cancellation(monkeypatch):
+    """Redis 操作被取消时，直接传播取消，不包装成后端异常。"""
+    limiter = make_limiter()
+
+    async def cancelled_eval(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(redis_client, "eval", cancelled_eval)
+
+    with pytest.raises(asyncio.CancelledError):
+        await limiter._eval("return 1", "member")
+
+
+@pytest.mark.asyncio
+async def test_renew_loop_propagates_cancellation(monkeypatch):
+    """续租操作收到取消时，续租任务应正常传播取消。"""
+    limiter = make_limiter()
+    owner_task = asyncio.current_task()
+    lease_lost = asyncio.Event()
+    backend_failed = asyncio.Event()
+
+    async def cancelled_sleep(_):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", cancelled_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await limiter._renew_loop(
+            "member",
+            owner_task,
+            lease_lost,
+            backend_failed,
+        )
+
+    assert not lease_lost.is_set()
+    assert not backend_failed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_renew_loop_propagates_cancelled_renew(monkeypatch):
+    """Redis 续租调用自身被取消时，不应误判为后端故障。"""
+    limiter = make_limiter()
+    owner_task = asyncio.current_task()
+    lease_lost = asyncio.Event()
+    backend_failed = asyncio.Event()
+
+    async def no_sleep(_):
+        return None
+
+    async def cancelled_renew(_):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(limiter, "_renew", cancelled_renew)
+
+    with pytest.raises(asyncio.CancelledError):
+        await limiter._renew_loop(
+            "member",
+            owner_task,
+            lease_lost,
+            backend_failed,
+        )
+
+    assert not lease_lost.is_set()
+    assert not backend_failed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_release_safely_ignores_backend_unavailable(monkeypatch):
+    """释放租约时 Redis 不可用，依赖 TTL 回收，不向外抛出后端异常。"""
+    limiter = make_limiter()
+
+    async def failed_release(_):
+        raise GlobalConcurrencyBackendUnavailable("Redis 不可用")
+
+    monkeypatch.setattr(limiter, "_release", failed_release)
+
+    await limiter._release_safely("member")
+
+
+@pytest.mark.asyncio
+async def test_release_safely_consumes_release_task_exception(monkeypatch):
+    """释放任务已结束时，读取任务结果并处理后端异常。"""
+    limiter = make_limiter()
+
+    async def failed_release(_):
+        raise GlobalConcurrencyBackendUnavailable("Redis 不可用")
+
+    monkeypatch.setattr(limiter, "_release", failed_release)
+
+    await limiter._release_safely("member")
+
+
+@pytest.mark.asyncio
+async def test_release_safely_finishes_release_before_propagating_cancel(
+    monkeypatch,
+):
+    """清理期间收到取消，仍等待独立释放任务完成，然后传播取消。"""
+    limiter = make_limiter()
+    release_started = asyncio.Event()
+    allow_release = asyncio.Event()
+
+    async def delayed_release(_):
+        release_started.set()
+        await allow_release.wait()
+
+    monkeypatch.setattr(limiter, "_release", delayed_release)
+
+    async def cancel_during_release():
+        release_task = asyncio.create_task(limiter._release_safely("member"))
+
+        await release_started.wait()
+        release_task.cancel()
+
+        await asyncio.sleep(0)
+        allow_release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await release_task
+
+    await cancel_during_release()
+
+@pytest.mark.asyncio
+async def test_acquire_raises_when_not_running_in_asyncio_task():
+    """当前执行上下文没有 asyncio Task 时，拒绝申请全局并发许可。"""
+    limiter = make_limiter()
+
+    with patch(
+        "app.services.global_concurrency.asyncio.current_task",
+        return_value=None,
+    ):
+        with pytest.raises(
+            RuntimeError,
+            match="全局并发许可必须在 asyncio Task 中申请",
+        ):
+            async with limiter.acquire():
+                pass
