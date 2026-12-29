@@ -73,6 +73,7 @@ async def test_lock_renew_failure_stops_business_task():
     assert fake_lock.owned_called
     assert fake_lock.release_called
 
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_renew_lock_success():
@@ -120,6 +121,7 @@ async def test_renew_lock_cancelled():
         replace_ttl=True,
     )
 
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_renew_lock_extend_failure():
@@ -147,6 +149,7 @@ async def test_renew_lock_extend_failure():
         60,
         replace_ttl=True,
     )
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -176,6 +179,7 @@ async def test_session_lock_does_not_release_unowned_lock():
     fake_lock.owned.assert_awaited_once()
     fake_lock.release.assert_not_awaited()
 
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_session_lock_handles_cleanup_error(caplog):
@@ -186,9 +190,7 @@ async def test_session_lock_handles_cleanup_error(caplog):
 
     fake_lock = AsyncMock()
     fake_lock.acquire.return_value = True
-    fake_lock.owned.side_effect = RuntimeError(
-        "模拟锁所有权检查失败"
-    )
+    fake_lock.owned.side_effect = RuntimeError("模拟锁所有权检查失败")
 
     async def fake_renew_lock(lock):
         await asyncio.Event().wait()
@@ -209,6 +211,7 @@ async def test_session_lock_handles_cleanup_error(caplog):
     fake_lock.release.assert_not_awaited()
 
     assert "Redis 锁清理失败" in caplog.text
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -241,6 +244,7 @@ async def test_session_lock_propagates_external_cancellation():
     assert exc_info.value.args == ("客户端主动断开",)
     fake_lock.release.assert_awaited_once()
 
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_renew_done_callback_ignores_error_during_cleanup():
@@ -267,6 +271,7 @@ async def test_renew_done_callback_ignores_error_during_cleanup():
             pass
 
     fake_lock.release.assert_awaited_once()
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -309,6 +314,7 @@ async def test_renew_done_callback_ignores_error_after_cleanup_started():
         await asyncio.sleep(0)
 
     fake_lock.release.assert_awaited_once()
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -365,6 +371,7 @@ async def test_renew_done_callback_returns_when_no_exception():
 
         fake_lock.release.assert_awaited_once()
 
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_session_lock_handles_cleanup_cancelled(caplog):
@@ -377,9 +384,7 @@ async def test_session_lock_handles_cleanup_cancelled(caplog):
     fake_lock.acquire.return_value = True
 
     # cleanup() 执行 lock.owned() 时模拟取消
-    fake_lock.owned.side_effect = asyncio.CancelledError(
-        "模拟锁清理阶段取消"
-    )
+    fake_lock.owned.side_effect = asyncio.CancelledError("模拟锁清理阶段取消")
 
     async def fake_renew_lock(lock):
         await asyncio.Event().wait()
@@ -403,3 +408,91 @@ async def test_session_lock_handles_cleanup_cancelled(caplog):
 
     # owned() 被取消，因此不会继续释放锁
     fake_lock.release.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_session_lock_acquire_error_is_propagated():
+    """Redis 获取锁失败时，记录错误 Span 后重新抛出原异常。"""
+    fake_lock = AsyncMock()
+    fake_lock.acquire.side_effect = RuntimeError("模拟 Redis acquire 失败")
+
+    with patch(
+        "app.sessions.manager.redis_client.lock",
+        return_value=fake_lock,
+    ):
+        with pytest.raises(
+            RuntimeError,
+            match="模拟 Redis acquire 失败",
+        ):
+            async with session_manager.session_lock("test-acquire-error"):
+                pytest.fail("获取锁失败，不应进入业务逻辑")
+
+    fake_lock.acquire.assert_awaited_once()
+    fake_lock.release.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_session_lock_cleanup_cancellation_is_logged(caplog):
+    """清理锁时收到 CancelledError，记录日志并完成清理流程。"""
+    import logging
+
+    fake_lock = AsyncMock()
+    fake_lock.acquire.return_value = True
+    fake_lock.owned.side_effect = asyncio.CancelledError("模拟清理阶段取消")
+
+    async def fake_renew_lock(lock):
+        await asyncio.Event().wait()
+
+    with patch(
+        "app.sessions.manager.redis_client.lock",
+        return_value=fake_lock,
+    ), patch.object(
+        session_manager,
+        "_renew_lock",
+        side_effect=fake_renew_lock,
+    ):
+        with caplog.at_level(logging.ERROR):
+            async with session_manager.session_lock("test-cleanup-cancel"):
+                pass
+
+    fake_lock.owned.assert_awaited_once()
+    fake_lock.release.assert_not_awaited()
+    assert "Redis 锁清理被取消" in caplog.text
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_session_lock_release_error_is_logged_and_suppressed(caplog):
+    """Redis 释放会话锁失败时，记录错误日志并完成清理。"""
+    import logging
+
+    fake_lock = AsyncMock()
+    fake_lock.acquire.return_value = True
+    fake_lock.owned.return_value = True
+    fake_lock.release.side_effect = RuntimeError(
+        "模拟 Redis release 失败"
+    )
+
+    async def fake_renew_lock(lock):
+        await asyncio.Event().wait()
+
+    with patch(
+        "app.sessions.manager.redis_client.lock",
+        return_value=fake_lock,
+    ), patch.object(
+        session_manager,
+        "_renew_lock",
+        side_effect=fake_renew_lock,
+    ):
+        with caplog.at_level(logging.ERROR):
+            async with session_manager.session_lock(
+                "test-release-error"
+            ):
+                pass
+
+    fake_lock.owned.assert_awaited_once()
+    fake_lock.release.assert_awaited_once()
+
+    assert "Redis 锁清理失败" in caplog.text
+    assert "模拟 Redis release 失败" in caplog.text

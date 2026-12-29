@@ -15,7 +15,15 @@ redis_instrumentor: RedisInstrumentor | None = None
 
 
 def setup_tracing() -> None:
-    """初始化 OpenTelemetry Tracing。"""
+    """初始化 OpenTelemetry Tracing。
+
+    Kubernetes 环境默认启用 OTLP 导出；
+    本地环境默认关闭网络导出，避免测试时连接不可用的 Collector。
+
+    可通过 OTEL_TRACES_EXPORTER 显式控制：
+    - otlp：启用 OTLP 导出
+    - none：关闭 Span 导出
+    """
     global tracer_provider, redis_instrumentor
 
     if tracer_provider is not None:
@@ -30,9 +38,25 @@ def setup_tracing() -> None:
 
     provider = TracerProvider(resource=resource)
 
-    exporter = OTLPSpanExporter()
+    # 优先读取显式配置；未配置时根据运行环境决定。
+    default_exporter = "otlp" if os.getenv("KUBERNETES_SERVICE_HOST") else "none"
+    exporter_mode = (
+        os.getenv(
+            "OTEL_TRACES_EXPORTER",
+            default_exporter,
+        )
+        .strip()
+        .lower()
+    )
 
-    provider.add_span_processor(BatchSpanProcessor(exporter))
+    if exporter_mode == "otlp":
+        exporter = OTLPSpanExporter()
+        provider.add_span_processor(BatchSpanProcessor(exporter))
+    elif exporter_mode != "none":
+        raise ValueError(
+            "Unsupported OTEL_TRACES_EXPORTER value: "
+            f"{exporter_mode!r}. Supported values: 'otlp', 'none'."
+        )
 
     trace.set_tracer_provider(provider)
 

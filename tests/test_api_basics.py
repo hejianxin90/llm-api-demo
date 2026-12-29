@@ -8,6 +8,8 @@ from app.sessions.manager import LockRenewalError
 from app.core.redis_client import redis_client
 from api import app, chat_stream, RequestIDMiddleware
 from starlette.requests import Request
+from app.services.concurrency import ConcurrencyLimitTimeout
+from app.models.chat import ChatRequest
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -40,6 +42,23 @@ async def test_health_check():
     assert response.json() == {
         "status": "healthy",
         "service": "llm-api-learning",
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_version():
+    """测试版本接口返回服务名称和应用版本。"""
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        response = await client.get("/version")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "service": "llm-api-learning",
+        "version": app.version,
     }
 
 
@@ -163,9 +182,7 @@ from app.sessions.manager import session_manager
 async def test_chat_success(test_session, monkeypatch):
     """测试普通聊天接口成功调用模型并保存对话历史。"""
 
-    mock_chat = AsyncMock(
-        return_value=("这是模拟的 AI 回复", 0.001)
-    )
+    mock_chat = AsyncMock(return_value=("这是模拟的 AI 回复", 0.001))
 
     monkeypatch.setattr(
         llm_service,
@@ -659,6 +676,49 @@ async def test_chat_rollback_failure(test_session, monkeypatch, caplog):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_chat_concurrency_rollback_failure(
+    test_session,
+    monkeypatch,
+    caplog,
+):
+    """全局并发控制失败且用户消息回滚失败时，仍返回 503。"""
+
+    async def raise_concurrency_error(messages):
+        raise ConcurrencyLimitTimeout("模拟并发许可超时")
+
+    async def raise_rollback_error(session_id, role, content):
+        raise RuntimeError("模拟回滚失败")
+
+    monkeypatch.setattr(
+        llm_service,
+        "chat_async_with_cost",
+        raise_concurrency_error,
+    )
+    monkeypatch.setattr(
+        session_manager,
+        "remove_message",
+        raise_rollback_error,
+    )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/chat",
+            json={
+                "session_id": test_session,
+                "message": "测试全局并发回滚失败",
+            },
+        )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "模型服务当前繁忙，请稍后重试"
+    assert "全局并发控制失败后回滚用户消息失败" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_app_lifespan(monkeypatch):
     """测试应用启动和关闭生命周期。"""
 
@@ -720,3 +780,193 @@ async def test_chat_stream_cancelled_error(
             pass
 
     assert "流式生成器收到取消信号" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_session_cost_record_failure(
+    test_session,
+    monkeypatch,
+    caplog,
+):
+    """Session 成本记录失败不应影响正常聊天响应。"""
+
+    mock_chat = AsyncMock(return_value=("这是测试回复", 0.001))
+
+    async def raise_cost_error(session_id, cost):
+        raise RuntimeError("模拟成本记录失败")
+
+    monkeypatch.setattr(
+        llm_service,
+        "chat_async_with_cost",
+        mock_chat,
+    )
+    monkeypatch.setattr(
+        session_manager,
+        "add_session_cost",
+        raise_cost_error,
+    )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/chat",
+            json={
+                "session_id": test_session,
+                "message": "测试成本记录失败",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "这是测试回复"
+    assert "记录 Session 成本失败" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_cost_callback_and_record_failure(
+    test_session,
+    monkeypatch,
+    caplog,
+):
+    """测试流式成本回调累计，以及成本记录失败时仍正常完成 SSE。"""
+
+    async def fake_chat_stream(messages, on_cost=None):
+        if on_cost is not None:
+            on_cost(0.001)
+            on_cost(0.002)
+
+        yield "这是流式测试回复"
+
+    cost_mock = AsyncMock(side_effect=RuntimeError("模拟流式成本记录失败"))
+
+    monkeypatch.setattr(
+        llm_service,
+        "chat_stream",
+        fake_chat_stream,
+    )
+    monkeypatch.setattr(
+        session_manager,
+        "add_session_cost",
+        cost_mock,
+    )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/chat/stream",
+            json={
+                "session_id": test_session,
+                "message": "测试流式成本累计",
+            },
+        )
+
+    assert response.status_code == 200
+    assert "event: done" in response.text
+    assert "event: error" not in response.text
+
+    cost_mock.assert_awaited_once()
+
+    recorded_session_id, recorded_cost = cost_mock.await_args.args
+
+    assert recorded_session_id == test_session
+    assert recorded_cost == pytest.approx(0.003)
+    assert "记录流式 Session 成本失败" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_concurrency_rollback_failure(
+    test_session,
+    monkeypatch,
+    caplog,
+):
+    """流式全局并发失败且用户消息回滚失败时，仍发送 SSE error。"""
+
+    async def raise_concurrency_error(messages, on_cost=None):
+        raise ConcurrencyLimitTimeout("模拟流式并发许可超时")
+        yield "unreachable"
+
+    async def raise_rollback_error(session_id, role, content):
+        raise RuntimeError("模拟流式回滚失败")
+
+    monkeypatch.setattr(
+        llm_service,
+        "chat_stream",
+        raise_concurrency_error,
+    )
+    monkeypatch.setattr(
+        session_manager,
+        "remove_message",
+        raise_rollback_error,
+    )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/chat/stream",
+            json={
+                "session_id": test_session,
+                "message": "测试流式并发回滚失败",
+            },
+        )
+
+    assert response.status_code == 200
+    assert "event: error" in response.text
+    assert "模型服务当前繁忙，请稍后重试" in response.text
+    assert "event: done" not in response.text
+
+    assert "流式全局并发控制失败后回滚用户消息失败" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_unhandled_generator_exception(
+    test_session,
+    monkeypatch,
+):
+    """测试流式生成器未处理异常时设置错误状态并重新抛出。"""
+
+    @asynccontextmanager
+    async def raise_unexpected_error(session_id):
+        raise RuntimeError("模拟未处理的生成器异常")
+        yield
+
+    monkeypatch.setattr(
+        session_manager,
+        "session_lock",
+        raise_unexpected_error,
+    )
+
+    request = ChatRequest(
+        session_id=test_session,
+        message="测试外层异常",
+    )
+
+    http_request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/stream",
+            "headers": [],
+            "query_string": b"",
+            "scheme": "http",
+            "server": ("test", 80),
+            "client": ("127.0.0.1", 12345),
+        }
+    )
+
+    response = await chat_stream(request, http_request)
+
+    with pytest.raises(
+        RuntimeError,
+        match="模拟未处理的生成器异常",
+    ):
+        async for chunk in response.body_iterator:
+            pass

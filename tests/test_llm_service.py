@@ -664,3 +664,85 @@ async def test_chat_stream_closes_stream_on_cancellation(service):
 
     stream.close.assert_awaited_once()
     service.async_client.chat.completions.create.assert_awaited_once()
+
+def test_is_peak_hours_returns_false_on_weekend(monkeypatch):
+    """周六、周日不属于高峰计费时段。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.services.llm_service import LLMService
+
+    class FakeDateTime:
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(
+                2026,
+                12,
+                26,
+                10,
+                0,
+                tzinfo=ZoneInfo("Asia/Shanghai"),
+            )
+
+    monkeypatch.setattr(
+        "app.services.llm_service.datetime",
+        FakeDateTime,
+    )
+
+    assert LLMService._is_peak_hours() is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_calls_on_cost_callback(service):
+    """收到 usage chunk 时，将计算出的成本传给 on_cost 回调。"""
+    from unittest.mock import MagicMock
+
+    costs = []
+
+    usage = MagicMock()
+    usage.prompt_tokens = 1000
+    usage.completion_tokens = 500
+    usage.prompt_cache_hit_tokens = 0
+    usage.prompt_cache_miss_tokens = 1000
+
+    class CostStream:
+        def __init__(self):
+            self.close = AsyncMock()
+
+        def __aiter__(self):
+            async def generate():
+                yield MagicMock(
+                    choices=[
+                        MagicMock(
+                            delta=MagicMock(content="回答"),
+                        )
+                    ],
+                    usage=None,
+                )
+                yield MagicMock(
+                    choices=[],
+                    usage=usage,
+                )
+
+            return generate()
+
+    stream = CostStream()
+
+    service.async_client.chat.completions.create = AsyncMock(
+        return_value=stream,
+    )
+
+    result = [
+        chunk
+        async for chunk in service.chat_stream(
+            [{"role": "user", "content": "Hi"}],
+            on_cost=costs.append,
+        )
+    ]
+
+    assert result == ["回答"]
+    assert len(costs) == 1
+    assert isinstance(costs[0], float)
+    assert costs[0] >= 0
+    stream.close.assert_awaited_once()
