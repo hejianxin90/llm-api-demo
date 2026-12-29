@@ -1,0 +1,59 @@
+
+name: Prometheus Alert Rules
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "k8s/monitoring/rules/**"
+      - "tests/prometheus/**"
+      - ".github/workflows/prometheus-rules.yml"
+
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "k8s/monitoring/rules/**"
+      - "tests/prometheus/**"
+      - ".github/workflows/prometheus-rules.yml"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-prometheus-rules:
+    name: Validate Prometheus Rules
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Prometheus version
+        run: |
+          docker run --rm \
+            --entrypoint promtool \
+            prom/prometheus:v3.17.0 \
+            --version
+
+      - name: Check Prometheus rule syntax
+        run: |
+          docker run --rm \
+            --entrypoint promtool \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace/tests/prometheus \
+            prom/prometheus:v3.17.0 \
+            check rules \
+            ../../k8s/monitoring/rules/api-alerts.yaml
+
+      - name: Run Prometheus rule tests
+        run: |
+          docker run --rm \
+            --entrypoint promtool \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace/tests/prometheus \
+            prom/prometheus:v3.17.0 \
+            test rules api-alerts-test.yml
