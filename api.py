@@ -868,4 +868,4 @@ async def chat_stream(
         },
     )
 
-# GitOps learning: verify the end-to-end image promotion workflow.
+# GitOps learning: verify automated Argo CD synchronization.
