@@ -1,3 +1,4 @@
+
 name: Docker Build and Publish
 
 on:
@@ -19,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout application repository
         uses: actions/checkout@v7
 
       - name: Set up QEMU
@@ -57,3 +58,69 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Only update GitOps after a successful image build and publish on main.
+      - name: Checkout GitOps repository
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/checkout@v7
+        with:
+          repository: hejianxin90/llm-api-gitops
+          ref: main
+          token: ${{ secrets.GITOPS_TOKEN }}
+          path: gitops
+
+      - name: Update GitOps image tag
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        working-directory: gitops
+        env:
+          IMAGE_TAG: sha-${{ github.sha }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          manifest = Path("apps/llm-api/kustomization.yaml")
+          content = manifest.read_text()
+          image_name = "name: ghcr.io/hejianxin90/llm-api-demo"
+
+          if image_name not in content:
+              raise SystemExit(
+                  f"Expected image transformer not found in {manifest}"
+              )
+
+          pattern = re.compile(r"(?m)^(\s+newTag:\s*).+$")
+          updated, count = pattern.subn(
+              lambda match: f"{match.group(1)}{os.environ['IMAGE_TAG']}",
+              content,
+              count=1,
+          )
+
+          if count != 1:
+              raise SystemExit(
+                  f"Expected exactly one newTag entry, found {count}"
+              )
+
+          manifest.write_text(updated)
+          print(f"Updated {manifest} to {os.environ['IMAGE_TAG']}")
+          PY
+
+      - name: Commit and push GitOps update
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        working-directory: gitops
+        env:
+          IMAGE_TAG: sha-${{ github.sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git diff --check
+          git diff -- apps/llm-api/kustomization.yaml
+
+          if git diff --quiet -- apps/llm-api/kustomization.yaml; then
+            echo "GitOps image tag is already up to date."
+          else
+            git add apps/llm-api/kustomization.yaml
+            git commit -m "gitops: promote llm-api image to ${IMAGE_TAG}"
+            git push origin main
+          fi
