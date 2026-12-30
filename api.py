@@ -867,3 +867,5 @@ async def chat_stream(
             "X-Accel-Buffering": "no",
         },
     )
+
+# GitOps learning: verify the end-to-end image promotion workflow.
